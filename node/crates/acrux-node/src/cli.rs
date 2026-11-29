@@ -117,7 +117,7 @@ pub async fn send(url: &str, keypair_path: &str, to: &str, lamports: u64, n: u8,
 /// decrypts the agreed blocks with the released keys, checks each against its proposer's attested
 /// commitment, merges and re-executes them on its own SVM (Algorithm 4, the fees, the threshold
 /// fragments), and compares the state hash with the net's and with its finalization certificate.
-pub async fn follow(url: &str, genesis: &str) -> Result<()> {
+pub async fn follow(url: &str, genesis: &str, checkpoint: Option<(&std::path::Path, &str)>) -> Result<()> {
     // Reuse the HTTP/TLS connection. Reconnecting for every page costs extra round trips on a
     // remote link even after the explorer views have been removed from the follower payload.
     let client = reqwest::Client::new();
@@ -125,7 +125,17 @@ pub async fn follow(url: &str, genesis: &str) -> Result<()> {
     let programs = genesis.programs.iter().map(|(address, path)| crate::execution::GenesisProgram {
         address: address.clone(), path: path.clone(),
     }).collect::<Vec<_>>();
-    let snapshot = follower_rpc(&client, url, "getExecutionSnapshot", json!({})).await?;
+    let snapshot = match checkpoint {
+        Some((path, expected)) => {
+            let bytes = std::fs::read(path).context("reading trusted checkpoint")?;
+            ensure!(Sha256::digest(&bytes)[..] == read_hash(expected)?[..], "Trusted checkpoint file digest mismatch");
+            serde_json::from_slice(&bytes).context("expected a getExecutionSnapshot result object")?
+        }
+        None => {
+            eprintln!("The configured gateway supplies the bootstrap snapshot and subsequent finality.");
+            follower_rpc(&client, url, "getExecutionSnapshot", json!({})).await?
+        }
+    };
     let (mut replay, mut last, start_hash) = load_follow_snapshot(snapshot, &genesis, &programs)?;
     println!("from cblock {last}: {} accounts loaded, state {} matches", replay.executor.account_count(), &start_hash[..12]);
     let mut head = follower_rpc(&client, url, "getFinalizedCblock", json!({})).await?;
@@ -184,6 +194,7 @@ pub async fn follow(url: &str, genesis: &str) -> Result<()> {
             });
         }
         if let Some(slot) = missing {
+            ensure!(checkpoint.is_none(), "History unavailable at slot {slot}; provide a newer independently authenticated checkpoint to continue");
             let snapshot = follower_rpc(&client, url, "getExecutionSnapshot", json!({})).await?;
             let loaded = load_follow_snapshot(snapshot, &genesis, &programs)?;
             ensure!(loaded.1 >= last, "the fresh snapshot is behind the already checked chain");
@@ -308,6 +319,7 @@ pub(crate) fn load_follow_snapshot(mut snapshot: Value, genesis: &crate::genesis
         executor.set_bridge_minimums(bridge.from_slot, bridge.min_withdrawal.iter().map(|(mint, amount)| crate::execution::MinimumWithdrawal { mint: *mint, amount: *amount }).collect());
         if let Some(native) = bridge.native_cutover()? { executor.set_native_cutover(native); } if let Some(slot) = bridge.native_mint_from_slot { executor.set_native_mint_from(slot); } if let Some(slot) = bridge.genesis_step_from_slot { executor.set_genesis_step_from(slot); } if let Some(slot) = bridge.rules_from_slot { executor.set_rules_from(slot); }
         if let Some(fee_burn) = bridge.fee_burn_activation()? { executor.set_fee_burn_config(fee_burn); }
+        if let Some(slot) = bridge.credit_refund_activation()? { executor.set_credit_refund_from(slot); }
         if let Some((from_slot, genesis_stake_lamports)) = stake_rule {
             let identities = config.as_ref().context("Public proposer configuration is missing")?.identities.iter().map(|identity| identity.parse()).collect::<std::result::Result<Vec<_>, _>>()?;
             executor.set_stake_config(crate::execution::StakeConfig { from_slot, epoch_slots: bridge.epoch_slots, genesis_stake_lamports, identities });
@@ -334,7 +346,7 @@ pub(crate) struct Replay {
 
 #[derive(Clone)]
 pub(crate) struct ReplayCheckpoint {
-    executor: crate::execution::ExecutorCheckpoint,
+    pub(crate) executor: crate::execution::ExecutorCheckpoint,
     threshold: crate::threshold::ThresholdCache,
     window: Option<u64>,
     pub(crate) proposers: Option<crate::protocol::ProposerSchedules>,
@@ -757,6 +769,7 @@ pub async fn import(url: &str, store: &str, genesis: &str) -> Result<()> {
         executor.set_bridge_minimums(bridge.from_slot, bridge.min_withdrawal.iter().map(|(mint, amount)| crate::execution::MinimumWithdrawal { mint: *mint, amount: *amount }).collect());
         if let Some(native) = bridge.native_cutover()? { executor.set_native_cutover(native); } if let Some(slot) = bridge.native_mint_from_slot { executor.set_native_mint_from(slot); } if let Some(slot) = bridge.genesis_step_from_slot { executor.set_genesis_step_from(slot); } if let Some(slot) = bridge.rules_from_slot { executor.set_rules_from(slot); }
         if let Some(fee_burn) = bridge.fee_burn_activation()? { executor.set_fee_burn_config(fee_burn); }
+        if let Some(slot) = bridge.credit_refund_activation()? { executor.set_credit_refund_from(slot); }
         if let Some((from_slot, genesis_stake_lamports)) = bridge.stake_activation()? {
             let config: crate::protocol::ProposerConfig = serde_json::from_value(snapshot.get("proposerConfig").context("Public proposer configuration is missing")?.clone())?;
             validate_proposer_config(&config, &genesis)?;

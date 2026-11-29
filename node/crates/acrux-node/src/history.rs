@@ -30,6 +30,22 @@ pub struct Kept {
 }
 
 impl Kept {
+    // Existing rows end immediately after the original bincode record.
+    fn encode(&self) -> Result<Vec<u8>> {
+        let mut bytes = bincode::serialize(self)?;
+        serde_json::to_writer(&mut bytes, &self.executed.metadata)?;
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut cursor = std::io::Cursor::new(bytes);
+        let mut entry: Self = bincode::deserialize_from(&mut cursor)?;
+        let suffix = &bytes[cursor.position() as usize..];
+        if !suffix.is_empty() {
+            entry.executed.metadata = serde_json::from_slice(suffix)?;
+        }
+        Ok(entry)
+    }
     /// The Acrux record, finalized: a kept transaction is one whose cblock finalized.
     pub fn record(&self) -> Option<Value> {
         let mut record: Value = serde_json::from_str(self.record.as_deref()?).ok()?;
@@ -93,7 +109,7 @@ impl History {
             let mut held = count.get("transactions")?.map_or(0, |v| v.value());
             for (signature, entry) in kept {
                 let slot = entry.executed.slot;
-                if transactions.insert(signature.as_str(), bincode::serialize(&entry)?.as_slice())?.is_none() {
+                if transactions.insert(signature.as_str(), entry.encode()?.as_slice())?.is_none() {
                     held += 1;
                     let hour = entry.executed.time.max(0) as u64 / 3600;
                     let used = hours.get(hour)?.map_or(0, |v| v.value());
@@ -123,7 +139,7 @@ impl History {
                 by_age.remove(key.as_str())?;
                 let signature = &key[17..];
                 let Some(entry) = transactions.remove(signature)? else { continue };
-                let entry: Kept = bincode::deserialize(entry.value())?;
+                let entry: Kept = Kept::decode(entry.value())?;
                 ids.remove(entry.executed.id.as_str())?;
                 for address in addresses(&entry.executed) {
                     by_address.remove(address_key(&address, entry.executed.slot, signature).as_str())?;
@@ -149,7 +165,7 @@ impl History {
     pub fn get(&self, signature: &str) -> Result<Option<Kept>> {
         let r = self.db.begin_read()?;
         Ok(match r.open_table(TRANSACTIONS)?.get(signature)? {
-            Some(entry) => Some(bincode::deserialize(entry.value())?),
+            Some(entry) => Some(Kept::decode(entry.value())?),
             None => None,
         })
     }
@@ -159,30 +175,28 @@ impl History {
         Ok(r.open_table(IDS)?.get(id)?.map(|s| s.value().to_owned()))
     }
 
-    /// An address's kept signatures, newest first: those older than slot `older_than`, skipping
-    /// `skip`, up to `limit`, stopping at `until`.
-    pub fn signatures_for(&self, address: &str, older_than: Option<u64>, skip: &dyn Fn(&str) -> bool, until: Option<&str>, limit: usize) -> Result<Vec<(String, Kept)>> {
+    /// Slot descending and signature ascending, exclusive of both cursors.
+    pub fn signatures_for(&self, address: &str, before: Option<(u64, &str)>, until: Option<(u64, &str)>, limit: usize) -> Result<Vec<(String, Kept)>> {
         let r = self.db.begin_read()?;
         let by_address = r.open_table(BY_ADDRESS)?;
         let transactions = r.open_table(TRANSACTIONS)?;
-        let from = match older_than {
-            Some(0) => return Ok(vec![]),
-            Some(slot) => format!("{address}/{:016x}/", u64::MAX - (slot - 1)),
-            None => format!("{address}/"),
-        };
-        let end = format!("{address}0");
+        let from = before.map_or_else(|| format!("{address}/"), |(slot, id)| address_key(address, slot, id));
+        let end = until.map_or_else(|| format!("{address}0"), |(slot, id)| address_key(address, slot, id));
+        if from >= end || limit == 0 {
+            return Ok(vec![]);
+        }
         let mut out = vec![];
         for entry in by_address.range(from.as_str()..end.as_str())? {
             let key = entry?.0.value().to_owned();
             let signature = &key[address.len() + 18..];
-            if Some(signature) == until || out.len() == limit {
+            if out.len() == limit {
                 break;
             }
-            if skip(signature) {
+            if key == from {
                 continue;
             }
             if let Some(entry) = transactions.get(signature)? {
-                out.push((signature.to_owned(), bincode::deserialize(entry.value())?));
+                out.push((signature.to_owned(), Kept::decode(entry.value())?));
             }
         }
         Ok(out)
@@ -234,8 +248,36 @@ mod tests {
 
     fn kept(payer: &Keypair, to: &solana_sdk::pubkey::Pubkey, slot: u64, lamports: u64) -> (String, Kept) {
         let tx = Transaction::new_signed_with_payer(&[system_instruction::transfer(&payer.pubkey(), to, lamports)], Some(&payer.pubkey()), &[payer], Hash::default());
-        let executed = Executed { id: format!("{slot:064x}"), slot, time: crate::solana::now(), bytes: bincode::serialize(&tx).unwrap(), fee: 5000, err: None, logs: vec![], units: 150, pre_balances: vec![], post_balances: vec![], pre_tokens: vec![], post_tokens: vec![] };
+        let executed = Executed { id: format!("{slot:064x}"), slot, time: crate::solana::now(), bytes: bincode::serialize(&tx).unwrap(), fee: 5000, err: None, metadata: Default::default(), logs: vec![], units: 150, pre_balances: vec![], post_balances: vec![], pre_tokens: vec![], post_tokens: vec![] };
         (tx.signatures[0].to_string(), Kept { executed, record: None })
+    }
+
+    #[test]
+    fn historical_rows_decode_with_or_without_rpc_metadata() {
+        let (_, mut record) = kept(&Keypair::new(), &solana_sdk::pubkey::Pubkey::new_unique(), 10, 1);
+        let old = bincode::serialize(&record).unwrap();
+        assert!(Kept::decode(&old).unwrap().executed.metadata.inner_instructions.is_none());
+        let trace = serde_json::json!([{"index": 0, "instructions": []}]);
+        record.executed.metadata.inner_instructions = Some(trace.clone());
+        assert_eq!(Kept::decode(&record.encode().unwrap()).unwrap().executed.metadata.inner_instructions, Some(trace));
+    }
+
+    #[test]
+    fn same_slot_signatures_page_in_index_order() {
+        let dir = std::env::temp_dir().join(format!("acrux-history-pagination-{}", std::process::id()));
+        let history = History::open(&dir.join("history.redb"), 7, 10).unwrap();
+        let to = solana_sdk::pubkey::Pubkey::new_unique();
+        let payer = Keypair::new();
+        let address = to.to_string();
+        history.write(vec![kept(&payer, &to, 7, 1), kept(&payer, &to, 7, 2)]).unwrap();
+        let all = history.signatures_for(&address, None, None, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        let next = history.signatures_for(&address, Some((7, &all[0].0)), None, 1).unwrap();
+        assert_eq!(next[0].0, all[1].0);
+        let previous = history.signatures_for(&address, None, Some((7, &all[1].0)), 1).unwrap();
+        assert_eq!(previous[0].0, all[0].0);
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -250,16 +292,16 @@ mod tests {
         history.write(vec![first.clone(), second.clone()]).unwrap();
         assert_eq!(history.get(&first.0).unwrap().unwrap().executed.slot, 10);
         assert_eq!(history.signature_of(&first.1.executed.id).unwrap().as_deref(), Some(first.0.as_str()));
-        let newest_first = history.signatures_for(&to.to_string(), None, &|_| false, None, 10).unwrap();
+        let newest_first = history.signatures_for(&to.to_string(), None, None, 10).unwrap();
         assert_eq!(newest_first.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), [second.0.as_str(), first.0.as_str()]);
-        assert_eq!(history.signatures_for(&to.to_string(), Some(20), &|_| false, None, 10).unwrap().len(), 1);
+        assert_eq!(history.signatures_for(&to.to_string(), Some((20, second.0.as_str())), None, 10).unwrap().len(), 1);
         assert_eq!(history.use_by_hour(1).unwrap()[0].1..=history.use_by_hour(1).unwrap()[0].2, 2..=2);
         // Past the kept count, the oldest go first.
         history.write(vec![kept(&a, &to, 30, 3), kept(&a, &to, 40, 4)]).unwrap();
         assert_eq!(history.count().unwrap(), 3);
         assert!(history.get(&first.0).unwrap().is_none());
         assert!(history.signature_of(&first.1.executed.id).unwrap().is_none());
-        assert_eq!(history.signatures_for(&to.to_string(), None, &|_| false, None, 10).unwrap().len(), 3);
+        assert_eq!(history.signatures_for(&to.to_string(), None, None, 10).unwrap().len(), 3);
         drop(history);
         let _ = std::fs::remove_dir_all(&dir);
     }

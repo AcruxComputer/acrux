@@ -5,9 +5,9 @@ import type { Proof } from './proof.js'
 export function pendingFinalityStore(store: KeeperTxStore): KeeperTxStore {
   return {
     ...store,
-    async update(key, patch) {
+    async update(key, patch, signedSignature) {
       if (patch.state === 'confirmed') return
-      await store.update(key, patch)
+      await store.update(key, patch, signedSignature)
     },
   }
 }

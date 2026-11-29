@@ -10,7 +10,7 @@ pub const MEMO_PREFIX: &str = "acrux-rule-v1:";
 /// The share of the epoch's admitted stake that puts a change in force.
 pub const PASS_PERCENT: u128 = 60;
 /// The keys this node applies from a rule in force: activation slots it gates in execution.
-pub const KNOWN_KEYS: &[&str] = &["genesisStepFromSlot", "nativeMintFromSlot"];
+pub const KNOWN_KEYS: &[&str] = &["genesisStepFromSlot", "nativeMintFromSlot", "creditRefundFromSlot"];
 const MAX_KEYS: usize = 8;
 const MAX_OPEN: usize = 16;
 

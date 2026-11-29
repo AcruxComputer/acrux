@@ -7,9 +7,6 @@ use serde_json::{json, Value};
 use solana_sdk::transaction::VersionedTransaction;
 use std::collections::{BTreeMap, VecDeque};
 
-/// How a failed transaction's error reads in Solana's shape: the execution's own message is in its
-/// logs and on `/tx/[id]`.
-pub static FAILED: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| json!({"InstructionError": [0, {"Custom": 0}]}));
 
 /// Signatures kept per address; Solana's own `getSignaturesForAddress` pages at 1,000.
 const PER_ADDRESS: usize = 1_000;
@@ -23,6 +20,8 @@ pub struct Executed {
     pub bytes: Vec<u8>,
     pub fee: u64,
     pub err: Option<String>,
+    #[serde(skip)]
+    pub metadata: RpcMetadata,
     pub logs: Vec<String>,
     pub units: u64,
     /// Lamports of the message's account keys before and after, fees included.
@@ -30,6 +29,28 @@ pub struct Executed {
     pub post_balances: Vec<u64>,
     pub pre_tokens: Vec<TokenBalance>,
     pub post_tokens: Vec<TokenBalance>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct RpcMetadata {
+    pub error: Option<Value>,
+    pub inner_instructions: Option<Value>,
+}
+
+impl Executed {
+    pub fn rpc_error(&self) -> Value {
+        self.metadata.error.clone().unwrap_or_else(|| self.err.as_ref().map_or(Value::Null, |reason| json!({"AcruxError":reason})))
+    }
+}
+
+pub fn record_error(tx: &Value) -> Value {
+    if tx["result"] == "success" { Value::Null }
+    else if !tx["rpcError"].is_null() { tx["rpcError"].clone() }
+    else { json!({"AcruxError": tx["failure"].as_str().unwrap_or("Execution failed")}) }
+}
+
+pub fn record_finalized(tx: &Value) -> bool {
+    tx["state"] == "finalized" || (tx["state"] == "failed" && !tx["finalization"].is_null())
 }
 
 /// A token account among a transaction's keys, as Solana's pre and post token balances list it.
@@ -47,7 +68,7 @@ impl TokenBalance {
     /// A token account's balance; `decimals` reads the mint's.
     pub fn read(index: u8, account: &solana_sdk::account::Account, decimals: impl Fn(&str) -> Option<u8>) -> Option<Self> {
         let data = &account.data;
-        if data.len() < 165 || data[108] == 0 {
+        if !is_token_account(&account.owner.to_string(), data) {
             return None;
         }
         let mint = pubkey(&data[0..32]);
@@ -135,23 +156,24 @@ impl SolanaIndex {
 
     /// Newest first, as Solana answers: up to `limit`, starting after `before` and stopping at
     /// `until` when given.
-    pub fn signatures_for(&self, address: &str, limit: usize, before: Option<&str>, until: Option<&str>) -> Vec<(&str, &Executed)> {
+    pub fn signatures_for(&self, address: &str, limit: usize, before: Option<(u64, &str)>, until: Option<(u64, &str)>) -> Vec<(&str, &Executed)> {
+        use std::cmp::Reverse;
         let Some(list) = self.by_address.get(address) else { return vec![] };
-        let mut started = before.is_none();
-        let mut out = vec![];
-        for (_, signature) in list.iter().rev() {
-            if !started {
-                started = Some(signature.as_str()) == before;
+        let mut rows = Vec::new();
+        for (slot, signature) in list {
+            let key = (Reverse(*slot), signature.as_str());
+            if before.is_some_and(|(s, id)| key <= (Reverse(s), id))
+                || until.is_some_and(|(s, id)| key >= (Reverse(s), id)) {
                 continue;
             }
-            if Some(signature.as_str()) == until || out.len() == limit {
-                break;
-            }
             if let Some(executed) = self.transactions.get(signature) {
-                out.push((signature.as_str(), executed));
+                rows.push((signature.as_str(), executed));
             }
         }
-        out
+        rows.sort_unstable_by_key(|(id, tx)| (Reverse(tx.slot), *id));
+        rows.dedup_by_key(|(id, _)| *id);
+        rows.truncate(limit);
+        rows
     }
 }
 
@@ -162,6 +184,19 @@ pub fn transaction_json(executed: &Executed, encoding: &str) -> Value {
         solana_sdk::message::VersionedMessage::Legacy(_) => json!("legacy"),
         solana_sdk::message::VersionedMessage::V0(_) => json!(0),
     };
+    let mut inner = executed.metadata.inner_instructions.clone().unwrap_or(Value::Null);
+    if encoding == "jsonParsed" {
+        for group in inner.as_array_mut().into_iter().flatten() {
+            for ix in group["instructions"].as_array_mut().into_iter().flatten() {
+                let Some(index) = ix["programIdIndex"].as_u64().and_then(|n| u8::try_from(n).ok()) else { continue };
+                let Ok(accounts) = serde_json::from_value::<Vec<u8>>(ix["accounts"].clone()) else { continue };
+                let Some(data) = ix["data"].as_str().and_then(|text| bs58::decode(text).into_vec().ok()) else { continue };
+                let height = ix["stackHeight"].clone();
+                *ix = parsed_instruction(tx.message.static_account_keys(), &solana_sdk::instruction::CompiledInstruction { program_id_index:index, accounts, data });
+                ix["stackHeight"] = height;
+            }
+        }
+    }
     let transaction = match encoding {
         "base64" => json!([B64.encode(&executed.bytes), "base64"]),
         "base58" => json!([bs58::encode(&executed.bytes).into_string(), "base58"]),
@@ -209,12 +244,12 @@ pub fn transaction_json(executed: &Executed, encoding: &str) -> Value {
         "version": version,
         "transaction": transaction,
         "meta": {
-            "err": executed.err.as_ref().map(|_| FAILED.clone()),
-            "status": match &executed.err { None => json!({"Ok": null}), Some(_) => json!({"Err": *FAILED}) },
+            "err": executed.rpc_error(),
+            "status": match &executed.err { None => json!({"Ok": null}), Some(_) => json!({"Err": executed.rpc_error()}) },
             "fee": executed.fee,
             "preBalances": executed.pre_balances,
             "postBalances": executed.post_balances,
-            "innerInstructions": [],
+            "innerInstructions": inner,
             "logMessages": executed.logs,
             "preTokenBalances": executed.pre_tokens.iter().map(TokenBalance::json).collect::<Vec<_>>(),
             "postTokenBalances": executed.post_tokens.iter().map(TokenBalance::json).collect::<Vec<_>>(),
@@ -241,25 +276,109 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 /// A token amount as Solana's `jsonParsed` gives it.
 pub fn token_amount(amount: u64, decimals: u8) -> Value {
     let ui = amount as f64 / 10f64.powi(decimals as i32);
-    let whole = amount / 10u64.pow(decimals as u32);
-    let fraction = amount % 10u64.pow(decimals as u32);
-    let ui_string = if decimals == 0 || fraction == 0 {
-        whole.to_string()
-    } else {
-        format!("{whole}.{:0width$}", fraction, width = decimals as usize).trim_end_matches('0').to_owned()
-    };
+    let mut ui_string = format!("{amount:0width$}", width = usize::from(decimals) + 1);
+    if decimals != 0 {
+        ui_string.insert(ui_string.len() - usize::from(decimals), '.');
+        ui_string.truncate(ui_string.trim_end_matches('0').trim_end_matches('.').len());
+    }
     json!({"amount": amount.to_string(), "decimals": decimals, "uiAmount": ui, "uiAmountString": ui_string})
 }
 
-/// SPL Token and Token-2022 accounts and mints in Solana's `jsonParsed` shape, read from their base
-/// layout (Token-2022 extensions are not listed). `decimals` reads a mint's decimals.
+#[test]
+fn token_precision_uses_all_mint_decimals() {
+    for decimals in 0..=u8::MAX {
+        let one = if decimals == 0 { "1".to_string() } else { format!("0.{}1", "0".repeat(usize::from(decimals) - 1)) };
+        assert_eq!(token_amount(1, decimals)["uiAmountString"], one);
+        assert_eq!(token_amount(0, decimals)["uiAmountString"], "0");
+    }
+    assert_eq!(token_amount(u64::MAX, 19)["uiAmountString"], "1.8446744073709551615");
+    assert_eq!(token_amount(1_200, 2)["uiAmountString"], "12");
+}
+
+#[test]
+fn token_views_distinguish_accounts_mints_and_multisigs() {
+    let mut holding = vec![0; 165];
+    holding[45] = 1; // The holder's public key may contain any byte at this position.
+    assert!(parse_token(TOKEN, &holding, |_| Some(6)).is_none());
+    holding[108] = 2;
+    assert_eq!(parse_token(TOKEN, &holding, |_| Some(6)).unwrap()["parsed"]["info"]["state"], "frozen");
+    let holding = solana_sdk::account::Account {
+        owner: solana_sdk::system_program::id(), data: holding, ..Default::default()
+    };
+    assert!(TokenBalance::read(0, &holding, |_| Some(6)).is_none());
+    let mut mint = vec![0; 200];
+    mint[45] = 1;
+    mint[165] = 1; // Token-2022 AccountType::Mint.
+    assert_eq!(parse_token(TOKEN_2022, &mint, |_| None).unwrap()["parsed"]["type"], "mint");
+    assert!(parse_token(TOKEN, &mint, |_| None).is_none());
+    let mut multisig = vec![0; 355];
+    multisig[108] = 1;
+    assert!(parse_token(TOKEN_2022, &multisig, |_| Some(6)).is_none());
+}
+
+// Token-2022 extended state carries AccountType after the 165-byte base region.
+// A 355-byte account is always reserved for the multisig layout.
+fn token_layout(owner: &str, data: &[u8], base_len: usize, account_type: u8) -> bool {
+    matches!(owner, TOKEN | TOKEN_2022) && (data.len() == base_len ||
+        (owner == TOKEN_2022 && data.len() != 355 && data.get(165) == Some(&account_type)))
+}
+
+pub fn is_token_account(owner: &str, data: &[u8]) -> bool {
+    token_layout(owner, data, 165, 2) && matches!(data[108], 1 | 2)
+}
+
+pub fn mint_decimals(owner: &str, data: &[u8]) -> Option<u8> {
+    (token_layout(owner, data, 82, 1) && data[45] == 1).then(|| data[44])
+}
+
+pub enum AccountFilter {
+    Size(usize),
+    Bytes(usize, Vec<u8>),
+    TokenState,
+}
+
+impl AccountFilter {
+    pub fn parse(filters: &Value) -> anyhow::Result<Vec<Self>> {
+        use anyhow::{ensure, Context};
+        if filters.is_null() { return Ok(vec![]) }
+        let filters = filters.as_array().context("Invalid params: filters must be an array")?;
+        ensure!(filters.len() <= 4, "Invalid params: at most four account filters are supported");
+        filters.iter().map(|filter| {
+            if filter == "tokenAccountState" { return Ok(Self::TokenState) }
+            ensure!(filter.as_object().is_some_and(|object| object.len() == 1), "Invalid params: invalid account filter");
+            if let Some(size) = filter["dataSize"].as_u64() {
+                return Ok(Self::Size(size.try_into()?));
+            }
+            let cmp = filter.get("memcmp").context("Invalid params: unknown account filter")?;
+            let offset = cmp["offset"].as_u64().context("Invalid params: missing memcmp offset")?.try_into()?;
+            let bytes = match (&cmp["bytes"], cmp["encoding"].as_str()) {
+                (Value::String(text), None | Some("base58")) => bs58::decode(text).into_vec().context("Invalid params: invalid base58 memcmp bytes")?,
+                (Value::String(text), Some("base64")) => B64.decode(text).context("Invalid params: invalid base64 memcmp bytes")?,
+                (Value::Array(_), None | Some("bytes")) => serde_json::from_value(cmp["bytes"].clone()).context("Invalid params: invalid memcmp byte array")?,
+                _ => anyhow::bail!("Invalid params: unsupported memcmp bytes or encoding"),
+            };
+            ensure!(bytes.len() <= 128, "Invalid params: memcmp accepts up to 128 bytes");
+            Ok(Self::Bytes(offset, bytes))
+        }).collect()
+    }
+
+    pub fn matches(&self, program: &str, data: &[u8]) -> bool {
+        match self {
+            Self::Size(size) => data.len() == *size,
+            Self::Bytes(offset, bytes) => data.get(*offset..).is_some_and(|suffix| suffix.starts_with(bytes)),
+            Self::TokenState => is_token_account(program, data),
+        }
+    }
+}
+
+/// SPL Token and Token-2022 account and mint base fields in Solana's jsonParsed shape.
 pub fn parse_token(owner: &str, data: &[u8], decimals: impl Fn(&str) -> Option<u8>) -> Option<Value> {
     let program = match owner {
         TOKEN => "spl-token",
         TOKEN_2022 => "spl-token-2022",
         _ => return None,
     };
-    let parsed = if data.len() >= 165 && (owner == TOKEN_2022 || data.len() == 165) && data[108] != 0 {
+    let parsed = if is_token_account(owner, data) {
         let mint = pubkey(&data[0..32]);
         let d = decimals(&mint)?;
         let native = data[109..113] == [1, 0, 0, 0];
@@ -281,11 +400,11 @@ pub fn parse_token(owner: &str, data: &[u8], decimals: impl Fn(&str) -> Option<u
             info["closeAuthority"] = json!(close);
         }
         json!({"type": "account", "info": info})
-    } else if data.len() >= 82 && data[45] == 1 {
+    } else if let Some(decimals) = mint_decimals(owner, data) {
         json!({"type": "mint", "info": {
             "mintAuthority": option_key(&data[0..36]),
             "supply": u64_at(data, 36).to_string(),
-            "decimals": data[44],
+            "decimals": decimals,
             "isInitialized": true,
             "freezeAuthority": option_key(&data[46..82]),
         }})
@@ -297,12 +416,19 @@ pub fn parse_token(owner: &str, data: &[u8], decimals: impl Fn(&str) -> Option<u
 
 /// One account in the encoding asked for: `base64` (the default), `base58`, or `jsonParsed`, which
 /// parses token accounts and mints and gives every other account as base64, as Solana does.
-pub fn account_json(account: &solana_sdk::account::Account, encoding: &str, decimals: impl Fn(&str) -> Option<u8>) -> Value {
+pub fn account_json(account: &solana_sdk::account::Account, encoding: &str, decimals: impl Fn(&str) -> Option<u8>, slice: Option<(usize, usize)>) -> Value {
     let owner = account.owner.to_string();
+    let binary = match slice {
+        Some((offset, length)) => {
+            let start = offset.min(account.data.len());
+            &account.data[start..start.saturating_add(length).min(account.data.len())]
+        }
+        None => account.data.as_slice(),
+    };
     let data = match encoding {
-        "base58" => json!([bs58::encode(&account.data).into_string(), "base58"]),
-        "jsonParsed" => parse_token(&owner, &account.data, decimals).unwrap_or_else(|| json!([B64.encode(&account.data), "base64"])),
-        _ => json!([B64.encode(&account.data), "base64"]),
+        "base58" => json!([bs58::encode(binary).into_string(), "base58"]),
+        "jsonParsed" => parse_token(&owner, &account.data, decimals).unwrap_or_else(|| json!([B64.encode(binary), "base64"])),
+        _ => json!([B64.encode(binary), "base64"]),
     };
     json!({"lamports": account.lamports, "owner": owner, "data": data, "executable": account.executable, "rentEpoch": u64::MAX, "space": account.data.len()})
 }

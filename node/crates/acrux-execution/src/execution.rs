@@ -80,6 +80,10 @@ pub struct ExecutionResult {
     pub logs: Vec<String>,
     pub compute_units: u64,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub rpc_error: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub inner_instructions: Option<serde_json::Value>,
     pub base_fee: u64,
     pub priority_fee: u64,
     /// The message's accounts, in its key order, before this transaction's base and priority
@@ -151,6 +155,26 @@ pub struct SkippedBridgeCredit {
     pub reason: BridgeCreditSkipReason,
 }
 
+/// A skipped deposit committed to this cblock's refund outbox. Its Solana deposit record
+/// remains the authority for the depositor, mint and amount.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreditRefund {
+    pub sequence: u64,
+    pub cblock: u64,
+    pub reason: BridgeCreditSkipReason,
+}
+
+/// Appended after the credited counter's original first eight bytes only from activation.
+/// Metadata reuses the counter's lamports; it issues no rent or native ACRUX.
+#[derive(Clone, Serialize, Deserialize)]
+struct CreditRefundState {
+    from_slot: u64,
+    next_sequence: u64,
+    refunded_base_units: u128,
+    cblock: Option<u64>,
+    sequences: Vec<u64>,
+}
+
 /// The bridge-owned account holding bincode SkippedBridgeCredit, without an Anchor discriminator.
 pub fn bridge_skipped_credit(bridge: &Pubkey, sequence: u64) -> Pubkey {
     Pubkey::find_program_address(&[b"skipped_credit", &sequence.to_le_bytes()], bridge).0
@@ -209,6 +233,8 @@ pub struct NativeSupply {
     pub circulating_lamports: u64,
     /// Whole-token fee burns allocated to epoch outboxes, expressed in native lamports.
     pub fee_burned_lamports: u64,
+    /// Native-mint skipped deposits committed for return on Solana, in mint base units.
+    pub refunded_base_units: u128,
 }
 
 #[derive(Clone, Debug)]
@@ -393,6 +419,7 @@ pub struct SvmExecutor {
     stake_config: Option<StakeConfig>,
     admission_config: Option<AdmissionConfig>,
     fee_burn_config: Option<FeeBurnConfig>,
+    credit_refund_from: Option<u64>,
     earnings: Earnings,
 }
 
@@ -607,6 +634,7 @@ impl SvmExecutor {
             stake_config: None,
             admission_config: None,
             fee_burn_config: None,
+            credit_refund_from: None,
             earnings: Earnings::default(),
         };
         for program in [
@@ -726,15 +754,52 @@ impl SvmExecutor {
         })
     }
 
+    pub fn bank_slot(&self, checkpoint: Option<&ExecutorCheckpoint>) -> u64 {
+        checkpoint.map_or(&self.recent, |state| &state.recent).back().map_or(0, |(_, slot)| *slot)
+    }
+
+    pub fn rpc_blockhash(&self, checkpoint: Option<&ExecutorCheckpoint>) -> (String, u64) {
+        let recent = checkpoint.map_or(&self.recent, |state| &state.recent);
+        let (hash, issued_slot) = recent[recent.len().saturating_sub(9)];
+        (hash.to_string(), issued_slot.saturating_add(BLOCKHASH_AGE_SLOTS))
+    }
+
+    pub fn blockhash_known_at(&self, checkpoint: Option<&ExecutorCheckpoint>, key: &str) -> bool {
+        let recent = checkpoint.map_or(&self.recent, |state| &state.recent);
+        Hash::from_str(key).is_ok_and(|key| recent.iter().any(|(h, _)| *h == key))
+    }
     pub fn latest_blockhash(&self) -> String {
-        let index = self.recent.len().saturating_sub(9);
-        self.recent[index].0.to_string()
+        self.rpc_blockhash(None).0
     }
     pub fn balance(&self, address: &str) -> Result<u64> {
         Ok(self
             .svm
             .get_balance(&Pubkey::from_str(address)?)
             .unwrap_or(0))
+    }
+    pub fn account_at(&self, checkpoint: Option<&ExecutorCheckpoint>, address: &str) -> Result<Option<Account>> {
+        match checkpoint {
+            Some(state) => Ok(state.accounts.get(&Pubkey::from_str(address)?).map(|a| a.as_ref().clone())),
+            None => self.account(address),
+        }
+    }
+    pub fn accounts_owned_at(&self, checkpoint: Option<&ExecutorCheckpoint>, owner: &str) -> Result<Vec<(String, Account)>> {
+        let owner = Pubkey::from_str(owner)?;
+        let accounts = checkpoint.map_or(&self.accounts, |state| &state.accounts);
+        Ok(accounts.iter().filter(|(_, a)| a.owner == owner).map(|(k, a)| (k.to_string(), a.as_ref().clone())).collect())
+    }
+    pub fn supply_at(&self, checkpoint: Option<&ExecutorCheckpoint>) -> Result<(u64, u64)> {
+        let Some(state) = checkpoint else {
+            return Ok((self.total_lamports()?, self.native_supply()?.map_or(0, |s| s.reserve_lamports)));
+        };
+        let mut reserve = 0;
+        if let Some(bridge) = self.bridge {
+            if let Some(gate) = state.accounts.get(&bridge_native(&bridge)).filter(|account| !native_wallet(account)) {
+                anyhow::ensure!(gate.owner == bridge && !gate.executable && gate.data.len() == 80 && gate.data[..8] == Sha256::digest(b"account:NativeGate")[..8], "Invalid native bridge gate");
+                reserve = u64::from_le_bytes(gate.data[64..72].try_into()?);
+            }
+        }
+        Ok((state.total_lamports.try_into()?, reserve))
     }
     pub fn account(&self, address: &str) -> Result<Option<Account>> {
         Ok(self.svm.get_account(&Pubkey::from_str(address)?))
@@ -1363,12 +1428,16 @@ impl SvmExecutor {
     }
 
     pub fn validator_stake_weights(&self, epoch: u64) -> Result<Vec<(Pubkey,u64)>> {
+        self.validator_stake_weights_at(&self.checkpoint(), epoch)
+    }
+
+    pub fn validator_stake_weights_at(&self, state: &ExecutorCheckpoint, epoch: u64) -> Result<Vec<(Pubkey,u64)>> {
         let rule = self.admission_config.as_ref().context("Admission is not configured")?;
-        let catalog = self.validator_catalog(&self.checkpoint())?;
-        let delegated = admission::delegated_weights(&self.accounts, &catalog, epoch)?;
-        let effective = self.effective_memberships(epoch)?.into_iter().map(|member| member.identity).collect::<BTreeSet<_>>();
+        let catalog = self.validator_catalog(state)?;
+        let delegated = admission::delegated_weights(&state.accounts, &catalog, epoch)?;
+        let effective = admission::memberships(&state.accounts, &rule.registry_program, epoch).into_iter().map(|member| member.identity).collect::<BTreeSet<_>>();
         let genesis = rule.genesis.iter().map(|(identity,_)| *identity).collect::<BTreeSet<_>>();
-        let genesis_stake = self.genesis_steps(&self.accounts)?.last().map_or(rule.genesis_stake_lamports, |(_,weight)| *weight);
+        let genesis_stake = self.genesis_steps(&state.accounts)?.last().map_or(rule.genesis_stake_lamports, |(_,weight)| *weight);
         catalog.into_iter().map(|identity| {
             let weight = if effective.contains(&identity) { delegated.get(&identity).copied().unwrap_or(0).checked_add(if genesis.contains(&identity) { genesis_stake } else { 0 }).context("Admission stake overflow")? } else { 0 };
             Ok((identity,weight))
@@ -1537,11 +1606,16 @@ impl SvmExecutor {
     /// Eligible native-funded delegations, in the fixed genesis identity order. Uninitialized or
     /// malformed public Stake-owned accounts are not delegations. Other validators join in build 5.
     pub fn stake_weights(&self, epoch: u64) -> Result<Vec<u64>> {
+        self.stake_weights_at(None, epoch)
+    }
+
+    pub fn stake_weights_at(&self, checkpoint: Option<&ExecutorCheckpoint>, epoch: u64) -> Result<Vec<u64>> {
         use solana_sdk::stake::state::StakeStateV2;
         let rule = self.stake_config.as_ref().context("Stake rule is not configured")?;
         let mut weights = vec![rule.genesis_stake_lamports;rule.identities.len()];
         let votes = rule.identities.iter().enumerate().map(|(index,identity)| (genesis_vote_address(identity),index)).collect::<BTreeMap<_,_>>();
-        for account in self.accounts.values().filter(|account| account.owner == solana_sdk::stake::program::id() && !account.executable && account.data.len() == StakeStateV2::size_of()) {
+        let accounts = checkpoint.map_or(&self.accounts, |state| &state.accounts);
+        for account in accounts.values().filter(|account| account.owner == solana_sdk::stake::program::id() && !account.executable && account.data.len() == StakeStateV2::size_of()) {
             let Ok(StakeStateV2::Stake(meta,stake,_)) = bincode::deserialize::<StakeStateV2>(&account.data) else { continue };
             let delegation = stake.delegation;
             if delegation.activation_epoch >= epoch || delegation.deactivation_epoch < epoch { continue }
@@ -1697,6 +1771,7 @@ impl SvmExecutor {
             withdrawn_lamports: value(56),
             circulating_lamports: self.total_lamports()?.checked_sub(reserve_lamports).context("Native supply fell below the fixed cutover reserve")?,
             fee_burned_lamports: raw_burned.checked_sub(pending).context("Allocated fee burns exceed raw burns")?,
+            refunded_base_units: self.credit_refund_state(&self.accounts)?.map_or(0, |state| state.refunded_base_units),
         }))
     }
 
@@ -1816,11 +1891,104 @@ impl SvmExecutor {
     }
 
     /// The next bridge sequence to credit: what the counter account holds, 0 before the first.
+    pub fn next_credit_at(&self, checkpoint: &ExecutorCheckpoint) -> u64 {
+        self.bridge.and_then(|b| checkpoint.accounts.get(&bridge_counter(&b)))
+            .and_then(|a| a.data.get(..8)).map_or(0, |d| u64::from_le_bytes(d.try_into().unwrap()))
+    }
     pub fn next_credit(&self) -> u64 {
         self.bridge
             .and_then(|b| self.svm.get_account(&bridge_counter(&b)))
             .and_then(|a| a.data.get(..8).map(|d| u64::from_le_bytes(d.try_into().unwrap())))
             .unwrap_or(0)
+    }
+
+    pub fn set_credit_refund_from(&mut self, slot: u64) {
+        self.credit_refund_from = Some(slot);
+    }
+
+    pub fn credit_refund_activation_at(&self, checkpoint: &ExecutorCheckpoint, slot: u64) -> Result<Option<u64>> {
+        let from = if self.rules_from.is_some_and(|from| slot >= from) {
+            crate::rules::effective_slot(&self.rules_state(&checkpoint.accounts)?.rules, "creditRefundFromSlot", self.credit_refund_from, slot)
+        } else { self.credit_refund_from };
+        Ok(from.filter(|from| slot >= *from))
+    }
+
+    pub fn next_refund_sequence_at(&self, checkpoint: &ExecutorCheckpoint) -> Result<u64> {
+        Ok(self.credit_refund_state(&checkpoint.accounts)?.map_or(0, |state| state.next_sequence))
+    }
+
+    fn credit_refund_state(&self, accounts: &BTreeMap<Pubkey, Arc<Account>>) -> Result<Option<CreditRefundState>> {
+        let Some(bridge) = self.bridge else { return Ok(None) };
+        let Some(account) = accounts.get(&bridge_counter(&bridge)).filter(|account| account.data.len() > 8) else { return Ok(None) };
+        anyhow::ensure!(account.owner == bridge && !account.executable
+            && account.data.get(8..16) == Some(&Sha256::digest(b"account:CreditRefundState")[..8]), "Invalid credit refund counter");
+        let state: CreditRefundState = bincode::deserialize(&account.data[16..])?;
+        let next = u64::from_le_bytes(account.data[..8].try_into().unwrap());
+        anyhow::ensure!(state.next_sequence <= next && state.sequences.windows(2).all(|pair| pair[0] < pair[1]), "Invalid credit refund cursor");
+        Ok(Some(state))
+    }
+
+    fn skipped_credit(&self, account: &Account) -> Result<(SkippedBridgeCredit, Option<u64>)> {
+        anyhow::ensure!(Some(account.owner) == self.bridge && !account.executable, "Invalid skipped credit owner");
+        let mut input = std::io::Cursor::new(&account.data);
+        let skipped: SkippedBridgeCredit = bincode::deserialize_from(&mut input)?;
+        let end = input.position() as usize;
+        let cblock = match &account.data[end..] {
+            [] => None,
+            bytes if bytes.len() == 8 => Some(u64::from_le_bytes(bytes.try_into().unwrap())),
+            _ => bail!("Invalid skipped credit refund suffix"),
+        };
+        Ok((skipped, cblock))
+    }
+
+    /// Emit every consumed skip once, including the pre-activation backlog. Only metadata in
+    /// existing bridge-owned accounts changes: native backing and all lamport balances stay put.
+    fn prepare_credit_refunds(&mut self, slot: u64) -> Result<()> {
+        let Some(from_slot) = self.effective_slot("creditRefundFromSlot", self.credit_refund_from, slot)?.filter(|from| slot >= *from) else { return Ok(()) };
+        let bridge = self.bridge.context("Credit refunds require the bridge")?;
+        let key = bridge_counter(&bridge);
+        let Some(mut counter) = self.svm.get_account(&key) else { return Ok(()) };
+        if native_wallet(&counter) { return Ok(()) }
+        anyhow::ensure!(counter.owner == bridge && !counter.executable && counter.data.len() >= 8, "Invalid credited counter");
+        let next = self.next_credit();
+        let previous = self.credit_refund_state(&self.accounts)?;
+        if previous.as_ref().is_some_and(|state| state.next_sequence == next) { return Ok(()) }
+        let mut state = previous.unwrap_or(CreditRefundState { from_slot, next_sequence:0, refunded_base_units:0, cblock:None, sequences:vec![] });
+        anyhow::ensure!(state.from_slot == from_slot, "Credit refund activation differs from committed state");
+        let cblock = slot / 4;
+        for sequence in state.next_sequence..next {
+            let skipped_key = bridge_skipped_credit(&bridge, sequence);
+            let Some(mut account) = self.svm.get_account(&skipped_key) else { continue };
+            if native_wallet(&account) { continue }
+            let (skipped, emitted) = self.skipped_credit(&account)?;
+            anyhow::ensure!(skipped.credit.sequence == sequence, "Skipped credit sequence differs from its PDA");
+            if emitted.is_some() { continue }
+            if state.cblock != Some(cblock) { state.cblock = Some(cblock); state.sequences.clear(); }
+            state.sequences.push(sequence);
+            if self.native_cutover.as_ref().is_some_and(|native| skipped.credit.solana_mint == native.solana_mint.to_string()) {
+                state.refunded_base_units = state.refunded_base_units.checked_add(u128::from(skipped.credit.amount)).context("Native refunded base units overflow")?;
+            }
+            account.data.extend_from_slice(&cblock.to_le_bytes());
+            self.put(skipped_key, account)?;
+        }
+        state.next_sequence = next;
+        counter.data.truncate(8);
+        counter.data.extend_from_slice(&Sha256::digest(b"account:CreditRefundState")[..8]);
+        counter.data.extend(bincode::serialize(&state)?);
+        self.put(key, counter)
+    }
+
+    /// A cblock reads the refund batch from its own hashed checkpoint, even when the current
+    /// executor has already consumed more deposits or advanced through later cblocks.
+    pub fn credit_refunds_at(&self, checkpoint: &ExecutorCheckpoint, cblock: u64) -> Result<Vec<CreditRefund>> {
+        let Some(state) = self.credit_refund_state(&checkpoint.accounts)?.filter(|state| state.cblock == Some(cblock)) else { return Ok(vec![]) };
+        let bridge = self.bridge.context("Credit refunds require the bridge")?;
+        state.sequences.into_iter().map(|sequence| {
+            let account = checkpoint.accounts.get(&bridge_skipped_credit(&bridge,sequence)).context("Refund is missing its skipped credit")?;
+            let (skipped, emitted) = self.skipped_credit(account)?;
+            anyhow::ensure!(skipped.credit.sequence == sequence && emitted == Some(cblock), "Refund batch differs from its skipped record");
+            Ok(CreditRefund { sequence, cblock, reason:skipped.reason })
+        }).collect()
     }
 
     /// The credits the next executed slot applies.
@@ -1950,7 +2118,9 @@ impl SvmExecutor {
             let lamports = self.svm.get_account(&key).map_or(0, |a| a.lamports).max(self.rent_exempt_minimum(8));
             // u64::MAX cannot be a finalized deposit sequence (the on-chain counter refuses its
             // increment). Saturate malformed input rather than panic at this internal boundary.
-            self.put(key, Account { lamports, data: next.saturating_add(1).to_le_bytes().to_vec(), owner: bridge, executable: false, rent_epoch: 0 })?;
+            let mut data = self.svm.get_account(&key).filter(|account| account.data.get(8..16) == Some(&Sha256::digest(b"account:CreditRefundState")[..8])).map_or_else(|| vec![0; 8], |account| account.data);
+            data[..8].copy_from_slice(&next.saturating_add(1).to_le_bytes());
+            self.put(key, Account { lamports, data, owner: bridge, executable: false, rent_epoch: 0 })?;
         }
         Ok(())
     }
@@ -1967,6 +2137,7 @@ impl SvmExecutor {
         self.apply_native_cutover(slot)?;
         self.apply_native_mint(slot)?;
         self.apply_credits()?;
+        self.prepare_credit_refunds(slot)?;
         self.prepare_fee_burn_epoch(slot)?;
         let mut merged = BTreeMap::<String, ExecutionItem>::new();
         for item in items {
@@ -2050,6 +2221,8 @@ impl SvmExecutor {
                 success: false,
                 logs: vec![],
                 compute_units: 0,
+                rpc_error: Some(serde_json::json!("BlockhashNotFound")),
+                inner_instructions: None,
                 error: Some("Blockhash expired before the transaction executed".into()),
                 base_fee: 0,
                 priority_fee: 0,
@@ -2085,6 +2258,8 @@ impl SvmExecutor {
                     success: false,
                     logs: vec![],
                     compute_units: 0,
+                    rpc_error: Some(serde_json::json!({"AcruxError": error.to_string()})),
+                    inner_instructions: None,
                     error: Some(error.to_string()),
                     base_fee: 0,
                     priority_fee,
@@ -2137,8 +2312,10 @@ impl SvmExecutor {
                         ExecutionResult {
                             id: candidate.id.clone(),
                             success: true,
+                            inner_instructions: Some(inner_trace(&info.meta)),
                             logs: info.meta.logs,
                             compute_units: info.meta.compute_units_consumed,
+                            rpc_error: None,
                             error: None,
                             base_fee,
                             priority_fee,
@@ -2149,8 +2326,10 @@ impl SvmExecutor {
                         ExecutionResult {
                             id: candidate.id.clone(),
                             success: false,
+                            inner_instructions: Some(inner_trace(&info.meta)),
                             logs: info.meta.logs,
                             compute_units: info.meta.compute_units_consumed,
+                            rpc_error: Some(serde_json::json!({"AcruxError": "Execution would spend the fee-payer reserve"})),
                             error: Some("Execution would spend the fee-payer reserve".into()),
                             base_fee,
                             priority_fee,
@@ -2162,6 +2341,8 @@ impl SvmExecutor {
                 Err(error) => ExecutionResult {
                     id: candidate.id.clone(),
                     success: false,
+                    rpc_error: Some(serde_json::to_value(&error.err)?),
+                    inner_instructions: Some(inner_trace(&error.meta)),
                     logs: error.meta.logs,
                     compute_units: error.meta.compute_units_consumed,
                     error: Some(error.err.to_string()),
@@ -2282,8 +2463,7 @@ impl SvmExecutor {
     }
     /// Every account the given program owns, for `getProgramAccounts`.
     pub fn accounts_owned_by(&self, owner: &str) -> Result<Vec<(String, Account)>> {
-        let owner = Pubkey::from_str(owner)?;
-        Ok(self.accounts.iter().filter(|(_, a)| a.owner == owner).map(|(k, a)| (k.to_string(), a.as_ref().clone())).collect())
+        self.accounts_owned_at(None, owner)
     }
     pub fn rent_exempt_minimum(&self, len: usize) -> u64 {
         self.svm.minimum_balance_for_rent_exemption(len)
@@ -2297,6 +2477,19 @@ impl SvmExecutor {
     pub fn state_hash(&self) -> String {
         hex::encode(self.accumulator)
     }
+}
+
+fn inner_trace(meta: &litesvm::types::TransactionMetadata) -> serde_json::Value {
+    let groups = meta.inner_instructions.iter().enumerate().filter(|(_, group)| !group.is_empty()).map(|(index, group)| {
+        let instructions = group.iter().map(|inner| serde_json::json!({
+            "programIdIndex": inner.instruction.program_id_index,
+            "accounts": inner.instruction.accounts,
+            "data": bs58::encode(&inner.instruction.data).into_string(),
+            "stackHeight": inner.stack_height
+        })).collect::<Vec<_>>();
+        serde_json::json!({"index": index, "instructions": instructions})
+    }).collect::<Vec<_>>();
+    serde_json::Value::Array(groups)
 }
 
 impl Executor for SvmExecutor {
@@ -2519,6 +2712,94 @@ mod tests {
         let record = executor.svm.get_account(&bridge_skipped_credit(&bridge, 1)).unwrap();
         assert_eq!(bincode::deserialize::<SkippedBridgeCredit>(&record.data).unwrap(), SkippedBridgeCredit { credit: overflow, reason: BridgeCreditSkipReason::BalanceOverflow });
         executor.execute_slot(2, vec![]).unwrap();
+    }
+
+    #[test]
+    fn skipped_credit_refunds_keep_old_hashes_backfill_once_and_replay_from_checkpoints() {
+        let bridge = Pubkey::new_unique(); let mint = Pubkey::new_unique();
+        let other_mint = Pubkey::new_unique(); let owner = Pubkey::new_unique(); let token_recipient = Pubkey::new_unique();
+        let native = NativeCutover { slot:4,solana_mint:mint,lamports_per_base_unit:1000 };
+        let credit = |sequence,recipient:Pubkey,amount| BridgeCredit { sequence,solana_mint:mint.to_string(),decimals:6,recipient:recipient.to_string(),amount };
+        let make = || {
+            let mut executor = SvmExecutor::new([],&[]).unwrap();
+            executor.set_bridge(bridge); executor.set_native_cutover(native.clone());
+            executor.put(token_recipient,Account { lamports:2_000_000,data:vec![0;165],owner:spl_token_id(),executable:false,rent_epoch:0 }).unwrap();
+            executor.put(bridge_counter(&bridge),Account { lamports:77,..Account::default() }).unwrap();
+            executor
+        };
+        let mut legacy = make(); let mut executor = make(); executor.set_credit_refund_from(16);
+        let invalid = BridgeCredit { sequence:2,solana_mint:other_mint.to_string(),decimals:6,recipient:"not-a-public-key".into(),amount:9 };
+        for slot in [3,4,5,6,7,15] {
+            let credits = match slot {
+                3=>vec![credit(0,owner,5)],5=>vec![credit(1,token_recipient,7)],6=>vec![invalid.clone()],
+                7=>vec![credit(3,owner,3),credit(4,owner,u64::MAX)],_=>vec![],
+            };
+            for chain in [&mut legacy,&mut executor] {
+                if slot==7 { chain.put(bridge_skipped_credit(&bridge,3),Account { lamports:99,..Account::default() }).unwrap(); }
+                chain.set_credits(credits.clone()); chain.execute_slot(slot,vec![]).unwrap();
+                assert!(chain.credit_refunds_at(&chain.checkpoint(),slot/4).unwrap().is_empty());
+                assert_eq!(chain.next_refund_sequence_at(&chain.checkpoint()).unwrap(),0,"pre-activation discovery cannot consume a historical skip");
+            }
+            assert_eq!(executor.state_hash(),legacy.state_hash(),"future refund configuration changes no historical committed byte");
+        }
+        assert_eq!(executor.next_credit(),5);
+        assert_eq!(executor.svm.get_account(&bridge_counter(&bridge)).unwrap().data,5u64.to_le_bytes());
+        let prefix = [1,2,4].map(|sequence|(sequence,executor.svm.get_account(&bridge_skipped_credit(&bridge,sequence)).unwrap()));
+        for (sequence,account) in &prefix {
+            let parsed:SkippedBridgeCredit=bincode::deserialize(&account.data).unwrap();
+            assert_eq!(parsed.credit.sequence,*sequence);
+        }
+        let before = executor.checkpoint();
+        let gate = executor.svm.get_account(&bridge_native(&bridge)).unwrap();
+        let total = executor.total_lamports().unwrap();
+        let mut saved = executor.snapshot_meta(&before);
+        saved.accounts = before.account_changes(None).0.into_iter().map(|(key,value)|(key.to_string(),value.as_ref().clone())).collect();
+        saved.executed = before.executed_changes(None).0;
+        let mut follower = SvmExecutor::from_state(&[],saved).unwrap();
+        follower.set_bridge(bridge); follower.set_native_cutover(native); follower.set_credit_refund_from(16);
+        assert_eq!(follower.state_hash(),executor.state_hash());
+        let next_skip = credit(5,token_recipient,2);
+        let mut end = None;
+        for slot in [16,17,19,20,21,23,24] {
+            for chain in [&mut executor,&mut follower] {
+                chain.set_credits(if slot==20 {vec![next_skip.clone()]} else {vec![]});
+                chain.execute_slot(slot,vec![]).unwrap();
+            }
+            assert_eq!(follower.state_hash(),executor.state_hash(),"snapshot follower computes the same refund metadata and state hash");
+            assert_eq!(executor.svm.get_account(&bridge_native(&bridge)).unwrap(),gate,"refund metadata changes no native gate byte or lamports");
+            if slot==16 {
+                assert_eq!(executor.total_lamports().unwrap(),total,"activation issues no metadata rent");
+                let refunds=executor.credit_refunds_at(&executor.checkpoint(),4).unwrap();
+                assert_eq!(refunds.iter().map(|refund|refund.sequence).collect::<Vec<_>>(),vec![1,2,4],"all reasons and other mints are refunded");
+                assert_eq!(executor.next_refund_sequence_at(&executor.checkpoint()).unwrap(),5);
+                assert_eq!(executor.native_supply().unwrap().unwrap().refunded_base_units,u128::from(u64::MAX)+7);
+                assert_eq!(executor.svm.get_account(&bridge_skipped_credit(&bridge,3)).unwrap(),Account {lamports:99,..Account::default()},"prefunded skip PDA for a credited deposit is not a skip record");
+                for (sequence,old) in &prefix {
+                    let marked=executor.svm.get_account(&bridge_skipped_credit(&bridge,*sequence)).unwrap();
+                    assert_eq!(marked.lamports,old.lamports);
+                    assert_eq!(&marked.data[..old.data.len()],old.data.as_slice());
+                    assert_eq!(&marked.data[old.data.len()..],&4u64.to_le_bytes());
+                }
+            }
+            if slot==19 { end=Some(executor.checkpoint()); }
+            if slot>=20 {
+                assert!(executor.credit_refunds_at(&executor.checkpoint(),4).unwrap().is_empty());
+                assert_eq!(executor.credit_refunds_at(end.as_ref().unwrap(),4).unwrap().len(),3,"old outbox reads its own checkpoint after the live batch advances");
+                assert_eq!(executor.native_supply().unwrap().unwrap().refunded_base_units,u128::from(u64::MAX)+9);
+            }
+        }
+        assert_eq!(executor.credit_refunds_at(&executor.checkpoint(),5).unwrap().iter().map(|refund|refund.sequence).collect::<Vec<_>>(),vec![5]);
+        assert!(executor.credit_refunds_at(&executor.checkpoint(),6).unwrap().is_empty());
+        let final_hash=executor.state_hash();
+        executor.restore(before).unwrap();
+        for slot in [16,17,19,20,21,23,24] {
+            executor.set_credits(if slot==20 {vec![next_skip.clone()]} else {vec![]}); executor.execute_slot(slot,vec![]).unwrap();
+        }
+        assert_eq!(executor.state_hash(),final_hash,"rollback restores both cursor and per-record suffix without double refunds");
+        let mut prefunded=SvmExecutor::new([],&[]).unwrap(); prefunded.set_bridge(bridge); prefunded.set_credit_refund_from(0);
+        let shell=Account {lamports:123,..Account::default()}; prefunded.put(bridge_counter(&bridge),shell.clone()).unwrap();
+        prefunded.execute_slot(0,vec![]).unwrap();
+        assert_eq!(prefunded.svm.get_account(&bridge_counter(&bridge)).unwrap(),shell,"prefunded empty counter is not processed deposit state");
     }
 
     #[test]
@@ -3532,6 +3813,22 @@ mod tests {
         assert_eq!(executor.balance(&payer.pubkey().to_string()).unwrap(), 10_000_000 - 1_026_000);
         // The proposer: inclusion 1,000, half the base fee 2,500, the priority fee 20,000.
         assert_eq!(executor.balance(&proposer.to_string()).unwrap(), 23_500);
+    }
+
+    #[test]
+    fn finalized_account_view_remains_at_its_checkpoint() {
+        let key = Pubkey::new_unique().to_string();
+        let mut executor = SvmExecutor::new([(key.clone(), 2_000_000)], &[]).unwrap();
+        let checkpoint = executor.checkpoint();
+        let supply = executor.supply_at(Some(&checkpoint)).unwrap();
+        let before = executor.account_at(Some(&checkpoint), &key).unwrap().unwrap();
+        executor.fund(&key, 5_000_000).unwrap();
+        let after = executor.account_at(None, &key).unwrap().unwrap();
+        assert_ne!(before.lamports, after.lamports);
+        assert_eq!(executor.account_at(Some(&checkpoint), &key).unwrap().unwrap(), before);
+        assert_eq!(executor.supply_at(Some(&checkpoint)).unwrap(), supply);
+        let owned = executor.accounts_owned_at(Some(&checkpoint), &before.owner.to_string()).unwrap();
+        assert_eq!(owned.into_iter().find(|(k, _)| *k == key).unwrap().1, before);
     }
 
     #[test]

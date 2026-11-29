@@ -1,10 +1,10 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { createGatewayClient, fromBase58, toBase64, type Slot, type Transaction, type Window } from '@acrux/contract'
-import { invalid, unavailable } from './errors.js'
+import { AcruxSubmissionError, invalid, unavailable } from './errors.js'
 import { seal } from './threshold.js'
 import { deriveHeader, headerBytes, transactionBytes, type SignedTransaction } from './transaction.js'
 
-export { AcruxError, type ErrorCode } from './errors.js'
+export { AcruxError, AcruxSubmissionError, type ErrorCode } from './errors.js'
 export { seal, open } from './threshold.js'
 export { deriveHeader, headerBytes, type SignedTransaction } from './transaction.js'
 export type { FragmentSubmission, Slot, Transaction, TxHeader } from '@acrux/contract'
@@ -41,12 +41,28 @@ export function connect(rpcUrl: string, options: { wsUrl?: string } = {}) {
     return [...online, ...window.proposers.filter(p => !online.includes(p))].slice(0, n).map(p => p.index)
   }
 
-  /** Every fragment is submitted, a refused one retried once (an identical retry is idempotent). */
-  async function submitFragments(fragments: FragmentSubmission[]) {
-    const submit = (fragment: FragmentSubmission) => gateway.call('submitFragment', fragment).then(() => null, (error: unknown) => error)
-    let failures = await Promise.all(fragments.map(submit))
-    failures = await Promise.all(failures.map((error, i) => (error ? submit(fragments[i]!) : null)))
-    return failures.filter(error => error !== null)
+  async function checkReceipt(header: { id: string; targetSlot: number }, result: Promise<{ id: string; targetSlot: number }>) {
+    try {
+      const receipt = await result
+      if (receipt.id !== header.id || receipt.targetSlot !== header.targetSlot) throw unavailable('The gateway receipt identifies a different submission.')
+    } catch (error) {
+      throw new AcruxSubmissionError(header.id, header.targetSlot, error)
+    }
+  }
+
+  function submitFragments(fragments: FragmentSubmission[], threshold: number) {
+    return new Promise<void>((resolve, reject) => {
+      let acknowledged = 0
+      let failed = 0
+      for (const fragment of fragments) {
+        const submit = () => checkReceipt(fragment.header, gateway.call('submitFragment', fragment))
+        submit().catch(submit).then(() => {
+          if (++acknowledged === threshold) resolve()
+        }, error => {
+          if (++failed > fragments.length - threshold) reject(error)
+        })
+      }
+    })
   }
 
   return {
@@ -69,14 +85,12 @@ export function connect(rpcUrl: string, options: { wsUrl?: string } = {}) {
       const header = deriveHeader(bytes, (slots.at(-1)?.slot ?? 0) + TARGET_LEAD)
       const to = receivers([current, ...schedule], header.targetSlot, n)
 
-      if (t === 1) await gateway.call('submitTransaction', { header, transaction: toBase64(bytes), receivers: to })
+      if (t === 1) await checkReceipt(header, gateway.call('submitTransaction', { header, transaction: toBase64(bytes), receivers: to }))
       else {
         const message = headerBytes(header)
         const signature = typeof signer === 'function' ? await signer(message) : ed25519.sign(message, signer!.secretKey.subarray(0, 32))
         if (!ed25519.verify(signature, message, fromBase58(header.feePayer))) throw invalid('`signer` is not the transaction\'s fee payer.')
-        const failures = await submitFragments(seal(bytes, header, signature, t, to))
-        // t admitted fragments are enough for the transaction to execute; with fewer it never does.
-        if (n - failures.length < t) throw failures[0]
+        await submitFragments(seal(bytes, header, signature, t, to), t)
       }
       return { id: header.id, targetSlot: header.targetSlot }
     },
@@ -91,7 +105,7 @@ export function connect(rpcUrl: string, options: { wsUrl?: string } = {}) {
           if (event.type === 'transaction.updated' && event.data.header.id === id) push(event.data)
         }, {
           // Whatever happened before the stream opened is in the gateway's record.
-          onOpen: () => { gateway.call('getTransaction', { id }).then(push, () => {}) },
+          onOpen: () => { gateway.call('getTransaction', { id }).then(push, () => push(unavailable('Could not reconcile the transaction after opening its event stream.'))) },
           onClose: () => push(unavailable('The event stream closed.')),
         })
         try {
@@ -99,14 +113,15 @@ export function connect(rpcUrl: string, options: { wsUrl?: string } = {}) {
             while (!queue.length) await new Promise<void>(resolve => { wake = resolve })
             const transaction = queue.shift()!
             if (transaction instanceof Error) throw transaction
-            if (transaction.state === 'unknown') continue
-            const stage = STATES[transaction.state]
+            if (!Object.prototype.hasOwnProperty.call(STATES, transaction.state)) continue
+            const state = transaction.state as keyof typeof STATES
+            const stage = STATES[state]
             const progress = stage * 4 + transaction.includedCount
             if (progress <= reached) continue
             reached = progress
             yield {
               id,
-              state: transaction.state === 'partly_included' ? 'included' : transaction.state,
+              state: state === 'partly_included' ? 'included' : state,
               included: transaction.includedCount,
               threshold: transaction.t,
               transaction,

@@ -120,6 +120,7 @@ pub struct GatewayState {
     pub cblock_proofs: BTreeMap<u64, Value>,
     /// Archived payloads stay in redb; only published slots/epochs/sequences are indexed here.
     pub bridge_archive: Option<Arc<crate::bridge::ProofArchiveStore>>,
+    pub archived_refunds: BTreeMap<u64, crate::bridge::ArchivedRefund>,
     pub archived_withdrawals: BTreeMap<u64, Vec<u64>>,
     pub epoch_cblock_proofs: BTreeMap<u64, u64>,
     pub bridge_program: Option<String>,
@@ -165,6 +166,7 @@ impl GatewayState {
             follower_earliest_slot: None,
             cblock_proofs: BTreeMap::new(),
             bridge_archive: None,
+            archived_refunds: BTreeMap::new(),
             archived_withdrawals: BTreeMap::new(),
             epoch_cblock_proofs: BTreeMap::new(),
             bridge_program: None,
@@ -365,7 +367,7 @@ async fn rpc_one(state: SharedGateway, client: std::net::IpAddr, request: Value)
     let omitted = request.get("params").is_none();
     let params = request.get("params").cloned().unwrap_or(json!({}));
     // Solana's methods take array params; Acrux's take an object. Solana-only methods may omit them.
-    let solana_only = matches!(method, "getHealth" | "getVersion" | "getGenesisHash" | "getFeeForMessage" | "simulateTransaction" | "getRecentPrioritizationFees" | "getBlockTime" | "getTokenAccountsByOwner" | "getTokenAccountBalance" | "getTokenSupply" | "getSupply" | "getBlockHeight" | "getEpochInfo" | "getAccountInfo" | "getMultipleAccounts" | "getProgramAccounts" | "getMinimumBalanceForRentExemption" | "getSignaturesForAddress" | "getVoteAccounts" | "sendTransaction" | "getSignatureStatuses" | "getRecentPerformanceSamples");
+    let solana_only = matches!(method, "getHealth" | "getVersion" | "getGenesisHash" | "getFeeForMessage" | "simulateTransaction" | "getRecentPrioritizationFees" | "getBlockTime" | "getTokenAccountsByOwner" | "getTokenAccountBalance" | "getTokenSupply" | "getSupply" | "getBlockHeight" | "getEpochInfo" | "getEpochSchedule" | "getAccountInfo" | "getMultipleAccounts" | "getProgramAccounts" | "getMinimumBalanceForRentExemption" | "getSignaturesForAddress" | "getVoteAccounts" | "sendTransaction" | "getSignatureStatuses" | "getRecentPerformanceSamples");
     let dual = matches!(method, "getSlot" | "getLatestBlockhash" | "getBalance" | "getTransaction");
     if params.is_array() || (omitted && dual) || (solana_only && !params.is_object()) || (solana_only && params.as_object().is_some_and(|o| o.is_empty())) {
         let params = if params.is_array() { params } else { json!([]) };
@@ -382,7 +384,10 @@ async fn rpc_one(state: SharedGateway, client: std::net::IpAddr, request: Value)
         return match command(&state, |reply| GatewayCommand::Solana { method: method.to_owned(), params, client: Some(client), reply }).await {
             Ok(result) => Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response(),
             Err(message) => {
-                let code = if message.starts_with("Method not found") { -32601 } else { -32002 };
+                let code = if message.starts_with("Method not found") { -32601 }
+                    else if message.starts_with("Invalid param") { -32602 }
+                    else if message.starts_with("Minimum context slot") { -32016 }
+                    else { -32002 };
                 Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})).into_response()
             }
         };
@@ -430,6 +435,7 @@ async fn rpc_one(state: SharedGateway, client: std::net::IpAddr, request: Value)
                 }
             }
         },
+        "getBridgeRefunds" => bridge_refund_page(&*state.read().await, &params),
         "getFeeBurns" => fee_burn_page(&state,&params).await,
         "getValidatorEarnings" | "getValidatorEarningsEpochs" => earnings_read(&state,method,&params).await,
         "getCblockProof" => {
@@ -721,6 +727,50 @@ async fn earnings_read(state:&SharedGateway,method:&str,params:&Value)->std::res
     }).await.map_err(|_|("INTERNAL_ERROR","The earnings read failed."))?
         .map_err(|_|("INTERNAL_ERROR","The earnings history could not be read."))?
         .ok_or(("NET_UNAVAILABLE","This epoch has no counted finalized slots yet."))
+}
+
+/// The frontier and the sequence index are published together after the proof is durable.
+fn bridge_refund_page(gateway: &GatewayState, params: &Value) -> std::result::Result<Value, (&'static str, &'static str)> {
+    let invalid_cursor = ("INVALID_INPUT", "fromSequence must be an unsigned decimal string.");
+    let from = match params.get("fromSequence") {
+        None => 0,
+        Some(value) => {
+            let text = value.as_str().ok_or(invalid_cursor)?;
+            let sequence = text.parse::<u64>().map_err(|_| invalid_cursor)?;
+            if text != sequence.to_string() { return Err(invalid_cursor); }
+            sequence
+        }
+    };
+    let limit = match params.get("limit") {
+        None => 100,
+        Some(value) => safe_integer(value).filter(|n| (1..=100).contains(n))
+            .ok_or(("INVALID_INPUT", "limit must be an integer between 1 and 100."))?,
+    };
+    if params.as_object().is_none_or(|obj| obj.keys().any(|key| key != "fromSequence" && key != "limit")) {
+        return Err(("INVALID_INPUT", "getBridgeRefunds takes only fromSequence and limit."));
+    }
+    let Some(program) = &gateway.bridge_program else {
+        return Ok(json!({"program":null,"items":[],"nextSequence":"0","hasMore":false}));
+    };
+    let (_, latest) = gateway.cblock_proofs.last_key_value()
+        .ok_or(("NET_UNAVAILABLE", "The finalized refund frontier is not available yet."))?;
+    let frontier = if latest["creditRefundFromSlot"].is_null() {
+        0 // A later activation can still refund any historical sequence.
+    } else {
+        latest["nextRefundSequence"].as_str().and_then(|s| s.parse::<u64>().ok())
+            .ok_or(("NET_UNAVAILABLE", "The finalized refund cursor is unavailable."))?
+    };
+    if from > frontier { return Err(("NET_UNAVAILABLE", "The saved cursor is ahead of the finalized refund frontier.")); }
+    let mut rows = gateway.archived_refunds.range(from..frontier).map(|(_, row)| row);
+    let mut items = Vec::new();
+    let mut next = from;
+    for row in rows.by_ref().take(limit as usize) {
+        items.push(json!({"sequence":row.sequence.to_string(),"cblock":row.cblock,"reason":row.reason}));
+        next = row.sequence + 1;
+    }
+    let has_more = rows.next().is_some();
+    if !has_more { next = frontier; }
+    Ok(json!({"program":program,"items":items,"nextSequence":next.to_string(),"hasMore":has_more}))
 }
 
 async fn fee_burn_page(state: &SharedGateway, params: &Value) -> std::result::Result<Value, (&'static str, &'static str)> {
@@ -1195,7 +1245,7 @@ enum SolanaSub {
     /// One-shot: notified once the transaction reaches the commitment, then dropped.
     Signature { signature: String, finalized: bool },
     /// Notified after each executed slot in which the account changed.
-    Account { address: String, encoding: String, last: Value },
+    Account { address: String, encoding: String, commitment: String, last: Option<Value> },
     Slot,
 }
 /// Subscriptions one connection may hold.
@@ -1210,11 +1260,9 @@ fn solana_reply(id: &Value, result: std::result::Result<Value, (i64, &str)>) -> 
 fn notification(method: &str, subscription: u64, slot: u64, value: Value) -> Value {
     json!({"jsonrpc": "2.0", "method": method, "params": {"result": {"context": {"slot": slot}, "value": value}, "subscription": subscription}})
 }
-async fn solana_account(state: &SharedGateway, address: &str, encoding: &str) -> Value {
-    command(state, |reply| GatewayCommand::Solana { method: "getAccountInfo".into(), params: json!([address, {"encoding": encoding}]), client: None, reply })
-        .await
-        .map(|answer| answer["value"].clone())
-        .unwrap_or(Value::Null)
+async fn solana_account(state: &SharedGateway, address: &str, encoding: &str, commitment: &str) -> Option<(u64, Value)> {
+    let answer = command(state, |reply| GatewayCommand::Solana { method: "getAccountInfo".into(), params: json!([address, {"encoding": encoding, "commitment": commitment}]), client: None, reply }).await.ok()?;
+    Some((answer["context"]["slot"].as_u64()?, answer["value"].clone()))
 }
 /// The signature's notification if its transaction has reached the commitment: read from `update`
 /// when it is that transaction's newest record, else from the gateway's.
@@ -1234,7 +1282,7 @@ async fn signature_reached(state: &SharedGateway, signature: &str, finalized: bo
     };
     reached.then(|| (
         tx["executedSlot"].as_u64().unwrap_or(0),
-        json!({"err": if tx["result"] == "success" { Value::Null } else { crate::solana::FAILED.clone() }}),
+        json!({"err": crate::solana::record_error(tx)}),
     ))
 }
 /// One Solana PubSub request: the reply, and a notification to send at once when one is due.
@@ -1260,8 +1308,12 @@ async fn solana_request(state: &SharedGateway, subs: &mut BTreeMap<u64, SolanaSu
         "accountSubscribe" => match params.get(0).and_then(Value::as_str).filter(|a| valid_address(a)) {
             Some(address) => {
                 let encoding = params[1]["encoding"].as_str().unwrap_or("base64").to_owned();
-                let last = solana_account(state, address, &encoding).await;
-                SolanaSub::Account { address: address.to_owned(), encoding, last }
+                let commitment = params[1]["commitment"].as_str().unwrap_or("finalized").to_owned();
+                if !matches!(commitment.as_str(), "processed" | "confirmed" | "finalized") {
+                    return vec![solana_reply(&id, Err((-32602, "Invalid commitment")))];
+                }
+                let last = solana_account(state, address, &encoding, &commitment).await.map(|(_, value)| value);
+                SolanaSub::Account { address: address.to_owned(), encoding, commitment, last }
             }
             None => return vec![solana_reply(&id, Err((-32602, "Invalid params: an address")))],
         },
@@ -1311,12 +1363,20 @@ async fn solana_notifications(state: &SharedGateway, subs: &mut BTreeMap<u64, So
         }
         "slot.executed" if slot > *last_executed => {
             *last_executed = slot;
+            let mut accounts = BTreeMap::new();
             for (subscription, sub) in subs.iter_mut() {
-                if let SolanaSub::Account { address, encoding, last } = sub {
-                    let now = solana_account(state, address, encoding).await;
-                    if now != *last {
-                        *last = now.clone();
-                        out.push(notification("accountNotification", *subscription, slot, now));
+                if let SolanaSub::Account { address, encoding, commitment, last } = sub {
+                    let key = (address.clone(), encoding.clone(), commitment.clone());
+                    let value = match accounts.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(solana_account(state, address, encoding, commitment).await)
+                        }
+                    };
+                    let Some((context_slot, now)) = value.as_ref() else { continue };
+                    if last.as_ref() != Some(now) {
+                        *last = Some(now.clone());
+                        out.push(notification("accountNotification", *subscription, *context_slot, now.clone()));
                     }
                 }
             }
@@ -1364,11 +1424,12 @@ async fn stream(mut socket: WebSocket, state: SharedGateway, acrux: bool) {
                     if parsed.get("version").and_then(Value::as_u64)!=Some(1){let event=control(&state,"stream.error",error("INVALID_INPUT","Unknown stream version.")).await;if !send(&mut socket,event).await{break;}continue;}
                     if parsed.get("type").and_then(Value::as_str)==Some("unsubscribe"){active=false;continue;}
                     if parsed.get("type").and_then(Value::as_str)!=Some("subscribe"){continue;}
-                    let Some(next)=parsed.get("filter").and_then(parse_filter)else{let event=control(&state,"stream.error",error("INVALID_INPUT","Invalid subscription filter.")).await;if !send(&mut socket,event).await{break;}continue;};filter=next;active=true;
+                    let Some(next)=parsed.get("filter").and_then(parse_filter)else{let event=control(&state,"stream.error",error("INVALID_INPUT","Invalid subscription filter.")).await;if !send(&mut socket,event).await{break;}continue;};
                     if parsed.get("afterSequence").is_some_and(|value|safe_integer(value).is_none()) || parsed.get("streamId").is_some_and(|value|!value.is_string()) {
                         let event=control(&state,"stream.error",error("INVALID_INPUT","Invalid subscription cursor or stream id.")).await;
                         if !send(&mut socket,event).await{break;}continue;
                     }
+                    filter=next;active=true;
                     let (snapshot,replay)={let s=state.read().await;let cursor=parsed.get("afterSequence").and_then(safe_integer);let same=parsed.get("streamId").and_then(Value::as_str).map(|id|id==s.stream_id).unwrap_or(true);
                         if let Some(cursor)=cursor.filter(|cursor|same&&*cursor<=s.sequence&&*cursor>=s.history.front().and_then(|e|e.get("sequence")).and_then(Value::as_u64).unwrap_or(s.sequence)){(None,s.history.iter().filter(|event|event.get("sequence").and_then(Value::as_u64).unwrap_or(0)>cursor&&matches(event,&filter)).cloned().collect::<Vec<_>>())}else{(Some(s.control("stream.resync",json!({"reason":if same{"filter_changed"}else{"restarted"},"snapshot":s.snapshot()}))),vec![])}};
                     if let Some(snapshot)=snapshot{last_sequence=snapshot["sequence"].as_u64().unwrap_or(0);if !send(&mut socket,snapshot).await{break;}}for event in replay{last_sequence=event["sequence"].as_u64().unwrap_or(last_sequence);if !send(&mut socket,event).await{return;}}

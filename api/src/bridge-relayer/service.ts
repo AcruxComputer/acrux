@@ -1,6 +1,8 @@
-import { ACRUX_BRIDGE_IDL, BRIDGE_RECIPIENT_TOKEN_ACCOUNT_MISSING } from '@acrux/contract'
+import { ACRUX_BRIDGE_IDL, BRIDGE_RECIPIENT_TOKEN_ACCOUNT_MISSING, fromBase58 } from '@acrux/contract'
 import { BorshAccountsCoder, Program, type Idl } from '@coral-xyz/anchor'
 import BN from 'bn.js'
+import { z } from 'zod'
+import { createHash } from 'node:crypto'
 import type { Prisma, PrismaClient } from '@prisma/client'
 import { Connection, PublicKey, SystemProgram, SYSVAR_INSTRUCTIONS_PUBKEY, VersionedTransaction, type AccountInfo, type Keypair, type TransactionInstruction } from '@solana/web3.js'
 import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync, unpackAccount, unpackMint } from '@solana/spl-token'
@@ -136,7 +138,7 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
   function savedProof(proof: Proof): Prisma.InputJsonObject {
     return {
       consensusSlot: proof.consensusSlot, chainId: proof.chainId, epochSlots: proof.epochSlots,
-      feeBurnFromSlot: proof.feeBurnFromSlot ?? null, admissionFromSlot: proof.admissionFromSlot ?? null, nativeMint: proof.nativeMint ?? null,
+      feeBurnFromSlot: proof.feeBurnFromSlot ?? null, admissionFromSlot: proof.admissionFromSlot ?? null, creditRefundFromSlot: proof.creditRefundFromSlot ?? null, nativeMint: proof.nativeMint ?? null,
       hash: proof.hash, outboxRoot: proof.outboxRoot, preimage: proof.preimage.toString('base64'),
       outbox: proof.outbox.map(entry => entry.toString('base64')), validators: proof.validators.map(key => key.toBase58()),
       stakes: proof.stakes, votes: proof.votes,
@@ -173,15 +175,15 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
     const deadline = Date.now() + CONFIRM_MS
     while (Date.now() < deadline) {
       const status = (await solana.getSignatureStatuses([row.signature], { searchTransactionHistory: true })).value[0]
-      if (status?.err && (status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized')) {
-        await store.update(row.key, { state: 'failed', error: 'Bridge transaction failed on chain.' })
+      if (status?.err && status.confirmationStatus === 'finalized') {
+        await store.update(row.key, { state: 'failed', error: 'Bridge transaction failed on chain.' }, row.signature)
         throw new Error('Bridge transaction failed on chain.')
       }
-      if (status?.confirmationStatus === 'confirmed' || status?.confirmationStatus === 'finalized') {
+      if (!status?.err && (status?.confirmationStatus === 'confirmed' || status?.confirmationStatus === 'finalized')) {
         solanaConfirmedSlot = Math.max(solanaConfirmedSlot, status.slot)
         if (status.confirmationStatus === 'finalized') {
           solanaFinalizedSlot = Math.max(solanaFinalizedSlot, status.slot)
-          await store.update(row.key, { state: 'confirmed' })
+          await store.update(row.key, { state: 'confirmed' }, row.signature)
         }
         if (commitment === 'confirmed' || status.confirmationStatus === 'finalized') return status
       }
@@ -197,8 +199,11 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
       // This task retries a landed failure on its own schedule. Preflight/transport ambiguity
       // remains signed and must follow the original bytes through confirmation or expiry.
       if (previous?.state === 'failed') {
-        await store.update(journalKey, { state: 'expired' })
-        previous = { ...previous, state: 'expired' }
+        const status = (await solana.getSignatureStatuses([previous.signature], { searchTransactionHistory: true })).value[0]
+        const state = status?.err && status.confirmationStatus === 'finalized' ? 'expired' : 'signed'
+        own()
+        await store.update(journalKey, { state, error: null })
+        previous = { ...previous, state, error: null }
       }
       let completed: KeeperTxRow | null = null
       let resumed = false
@@ -216,7 +221,7 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
         } else {
           // A finalized post/attest/close can need a new generation after its cblock was closed
           // and reposted. A completed money action's permanent bit cannot disappear.
-          if (status.confirmationStatus !== 'finalized' || (event === 'bridge_released' || event === 'bridge_fee_burned')) throw new Error('Bridge transaction effect is not visible; reconcile its original bytes next tick.')
+          if (status.confirmationStatus !== 'finalized' || ['bridge_released', 'bridge_fee_burned', 'bridge_refunded'].includes(event)) throw new Error('Bridge transaction effect is not visible; reconcile its original bytes next tick.')
           await store.update(journalKey, { state: 'expired' })
         }
       }
@@ -225,9 +230,9 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
         completed = await store.get(journalKey)
         if (!completed) throw new Error('Bridge transaction journal is missing.')
         await receipt(completed, commitment)
-        // Confirmed execution establishes intermediate writes; both money actions also check
+        // Confirmed execution establishes intermediate writes; money actions also check
         // their permanent bitmap at finality before being reported complete.
-        if ((event === 'bridge_released' || event === 'bridge_fee_burned') && !await applied(commitment)) throw new Error('Finalized bridge replay bit is missing.')
+        if (['bridge_released', 'bridge_fee_burned', 'bridge_refunded'].includes(event) && !await applied(commitment)) throw new Error('Finalized bridge replay bit is missing.')
       }
       log({ event, ...fields, signature: completed.signature, commitment, ...(resumed ? { resumed: true } : {}) })
     } catch (error) {
@@ -286,7 +291,7 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
     }
   }
   type RecipientTokenAccount = { destination: PublicKey; tokenProgram: PublicKey }
-  async function recipientTokenAccount(entry: Extract<Entry, { kind: 'withdrawal' }>): Promise<RecipientTokenAccount> {
+  async function recipientTokenAccount(entry: { mint: PublicKey; recipient: PublicKey }): Promise<RecipientTokenAccount> {
     const tokenProgram = await mintTokenProgram(entry.mint)
     const destination = getAssociatedTokenAddressSync(entry.mint, entry.recipient, true, tokenProgram)
     const info = await solana.getAccountInfo(destination, { commitment: 'confirmed', minContextSlot: solanaConfirmedSlot })
@@ -379,6 +384,160 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
     }))
     for (const result of results) if (result.status === 'rejected') throw result.reason
   }
+  type RefundRow = Awaited<ReturnType<PrismaClient['bridgeRefund']['findUniqueOrThrow']>>
+  type Deposit = { sequence: BN; depositor: PublicKey; recipient: PublicKey; mint: PublicKey; amount: BN }
+  const refundKey = (sequence: number) => ({ program_sequence: { program: programName, sequence: BigInt(sequence) } })
+  const refundDiscriminator = createHash('sha256').update('global:refund').digest().subarray(0, 8)
+  async function isRefunded(sequence: number) {
+    const bucket = Math.floor(sequence / 8192)
+    const info = await solana.getAccountInfo(pda(Buffer.from('refunded'), u64(bucket)), { commitment: 'finalized', minContextSlot: solanaFinalizedSlot })
+    if (!info || !info.executable && info.owner.equals(SystemProgram.programId) && info.data.length === 0) return false
+    const state = decode<ReleasedBucket>('Refunded', info)
+    if (exact(state.bucket, 'refund bucket') !== bucket) throw new Error('Refund bucket differs.')
+    const bit = sequence % 8192
+    return !!(state.bits[Math.floor(bit / 8)] & (1 << (bit % 8)))
+  }
+  async function deferRefund(row: RefundRow, error: unknown) {
+    own()
+    const attempts = row.attempts + 1
+    const missing = error instanceof Error && error.message === BRIDGE_RECIPIENT_TOKEN_ACCOUNT_MISSING
+    const retired = error instanceof Error && error.message === RETIRED_ACCOUNT_CREATION
+    const nextAttemptAt = new Date(Date.now() + (missing || retired || balance < UNFUNDED_LAMPORTS ? 1 : attempts === 1 ? 2 : attempts === 2 ? 5 : 60) * 60_000)
+    const failure = missing ? BRIDGE_RECIPIENT_TOKEN_ACCOUNT_MISSING : reason(error)
+    await db.bridgeRefund.update({ where: refundKey(exact(row.sequence, 'refund sequence')), data: { attempts, reason: failure, nextAttemptAt } })
+    log({ event: 'bridge_refund_deferred', sequence: row.sequence.toString(), cblock: row.cblock.toString(), attempts, nextAttemptAt: nextAttemptAt.toISOString(), error: failure })
+  }
+  async function completeRefund(sequence: number, signature: string) {
+    own()
+    await db.bridgeRefund.update({ where: refundKey(sequence), data: { signature, reason: null, signatureSearchBefore: null } })
+    const key = `bridge:${programName}:refund:${sequence}`, previous = await store.get(key)
+    if (previous?.state === 'signed' && previous.signature === signature) await store.update(key, { state: 'confirmed' })
+  }
+  async function refundedSignature(row: RefundRow) {
+    const sequence = exact(row.sequence, 'refund sequence'), record = pda(Buffer.from('deposit'), u64(sequence))
+    const matches = async (signature: string) => {
+      const tx = await solana.getParsedTransaction(signature, { commitment: 'finalized', maxSupportedTransactionVersion: 0 })
+      if (!tx?.meta || tx.meta.err !== null) return false
+      const isRefund = (instruction: typeof tx.transaction.message.instructions[number]) => {
+        if (!instruction.programId.equals(config.program) || !('data' in instruction)) return false
+        const bytes = Buffer.from(fromBase58(instruction.data))
+        return bytes.length >= 16 && bytes.subarray(0, 8).equals(refundDiscriminator) && bytes.readBigUInt64LE(8) === BigInt(sequence) && instruction.accounts.some(account => account.equals(record))
+      }
+      if (tx.transaction.message.instructions.some(isRefund)) return true
+      // A caller can catch a failed CPI while its transaction succeeds. Match each bridge
+      // invocation in execution order and require that refund invocation's own success log.
+      const invocations: boolean[] = []
+      for (const [index, instruction] of tx.transaction.message.instructions.entries()) {
+        if (instruction.programId.equals(config.program)) invocations.push(isRefund(instruction))
+        for (const inner of tx.meta.innerInstructions?.find(group => group.index === index)?.instructions ?? []) {
+          if (inner.programId.equals(config.program)) invocations.push(isRefund(inner))
+        }
+      }
+      const stack: boolean[] = []
+      let invocation = 0
+      for (const line of tx.meta.logMessages ?? []) {
+        if (line.startsWith(`Program ${programName} invoke [`)) stack.push(invocations[invocation++] ?? false)
+        else if (line === `Program ${programName} success`) { if (stack.pop()) return true }
+        else if (line.startsWith(`Program ${programName} failed:`)) stack.pop()
+      }
+      return false
+    }
+    const ownRow = await store.get(`bridge:${programName}:refund:${sequence}`)
+    if (ownRow && await matches(ownRow.signature)) return ownRow.signature
+    // Continue through deposit history on later retries rather than repeatedly inspecting its
+    // newest page. A temporarily unavailable parsed transaction is revisited after a full pass.
+    const history = await solana.getSignaturesForAddress(record, { limit: Math.min(1000, config.maxRetryWithdrawalsPerCycle), ...(row.signatureSearchBefore ? { before: row.signatureSearchBefore } : {}) }, 'finalized')
+    for (const item of history) {
+      if (item.err === null && item.signature !== ownRow?.signature && await matches(item.signature)) return item.signature
+    }
+    own()
+    await db.bridgeRefund.update({ where: refundKey(sequence), data: { signatureSearchBefore: history.at(-1)?.signature ?? null } })
+    throw new Error('The refund is finalized; its successful payout signature is still being located in deposit history.')
+  }
+  async function saveRefunds(cursor: number) {
+    const decimal = z.string().regex(/^(0|[1-9]\d*)$/).refine(value => BigInt(value) <= 18_446_744_073_709_551_615n)
+    const pageSchema = z.object({ program: z.string().nullable(), items: z.array(z.object({ sequence: decimal, cblock: z.number().int().nonnegative().max(Math.floor(Number.MAX_SAFE_INTEGER / 4)), reason: z.string().min(1) })).max(100), nextSequence: decimal, hasMore: z.boolean() })
+    const visited = new Set<number>(), proofs = new Map<number, Proof>()
+    for (;;) {
+      const response = await fetch(config.gatewayUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getBridgeRefunds', params: { fromSequence: String(cursor), limit: 100 } }), signal: AbortSignal.timeout(RPC_MS) })
+      if (!response.ok) throw new Error('Gateway refund discovery failed.')
+      const body = await response.json() as { result?: unknown; error?: unknown }
+      if (body.error) throw new Error('Gateway refund discovery failed.')
+      const page = pageSchema.parse(body.result)
+      const next = exact(BigInt(page.nextSequence), 'saved refund cursor')
+      if (page.program !== programName || next < cursor || page.hasMore && !page.items.length) throw new Error('Gateway refund cursor or program differs.')
+      let previous = cursor - 1
+      for (const item of page.items) {
+        const sequence = exact(BigInt(item.sequence), 'refund sequence')
+        if (sequence <= previous || sequence < cursor || sequence >= next) throw new Error('Gateway refund records are not an ascending page.')
+        previous = sequence
+        if (!visited.has(item.cblock) && visited.size >= config.maxSavedCblocksPerCycle) return item.cblock
+        visited.add(item.cblock)
+        let retained = proofs.get(item.cblock)
+        if (!retained) { retained = await proof({ consensusSlot: item.cblock }); proofs.set(item.cblock, retained) }
+        if (!retained.entries.some(entry => entry.kind === 'refund' && entry.sequence === sequence)) throw new Error('Finalized refund record does not match its certified outbox.')
+        const retainedProof = retained
+        own()
+        await db.$transaction(async tx => {
+          await tx.bridgeRefund.upsert({ where: refundKey(sequence), create: { program: programName, sequence: BigInt(sequence), cblock: BigInt(item.cblock), epoch: BigInt(Math.floor(item.cblock * 4 / epochSlots)), skipReason: item.reason, proof: savedProof(retainedProof), reason: null, attempts: 0, nextAttemptAt: new Date() }, update: {} })
+          own()
+          await tx.bridgeRelayerState.update({ where: { program: programName }, data: { savedRefundSequence: BigInt(sequence + 1) } })
+        })
+        cursor = sequence + 1
+        log({ event: 'bridge_refund_saved', sequence, cblock: item.cblock })
+      }
+      own()
+      await db.bridgeRelayerState.update({ where: { program: programName }, data: { savedRefundSequence: BigInt(next) } })
+      cursor = next
+      if (!page.hasMore) return null
+    }
+  }
+  async function payRefunds(rows: RefundRow[]) {
+    type Target = { row: RefundRow; proof: Proof; sequence: number; index: number; deposit: Deposit; record: PublicKey; account: RecipientTokenAccount }
+    const groups = new Map<string, { proof: Proof; targets: Target[] }>()
+    const checked = await Promise.allSettled(rows.map(async row => {
+      const sequence = exact(row.sequence, 'refund sequence')
+      try {
+        if (await isRefunded(sequence)) {
+          const signature = await refundedSignature(row)
+          await completeRefund(sequence, signature)
+          log({ event: 'bridge_refund_reconciled', sequence, signature, commitment: 'finalized' })
+          return
+        }
+        const retained = readProof(row.proof, epochSlots, chainId)
+        const index = retained.entries.findIndex(entry => entry.kind === 'refund' && entry.sequence === sequence)
+        if (index < 0 || retained.consensusSlot !== exact(row.cblock, 'refund cblock')) throw new Error('Saved refund proof is inconsistent.')
+        const record = pda(Buffer.from('deposit'), u64(sequence))
+        const deposit = await account<Deposit>(solana, record, 'DepositRecord', 'finalized')
+        if (!deposit || exact(deposit.sequence, 'deposit sequence') !== sequence) throw new Error('Solana refund deposit record is missing or inconsistent.')
+        const destination = await recipientTokenAccount({ mint: deposit.mint, recipient: deposit.depositor })
+        let group = groups.get(retained.hash)
+        if (!group) { group = { proof: retained, targets: [] }; groups.set(retained.hash, group) }
+        group.targets.push({ row, proof: retained, sequence, index, deposit, record, account: destination })
+      } catch (error) { await deferRefund(row, error) }
+    }))
+    for (const result of checked) if (result.status === 'rejected') throw result.reason
+    const paid = await Promise.allSettled([...groups.values()].map(async group => {
+      let cblock: PublicKey
+      try { cblock = await certify(group.proof) }
+      catch (error) {
+        await Promise.all(group.targets.map(target => deferRefund(target.row, error)))
+        return
+      }
+      const results = await Promise.allSettled(group.targets.map(async target => {
+        try {
+          await action('bridge_refunded', `refund:${target.sequence}`, { sequence: target.sequence, cblock: target.proof.consensusSlot, amount: target.deposit.amount.toString() }, async () => [
+            await program.methods.refund(new BN(target.sequence), outboxProof(target.proof.outbox, target.index)).accountsStrict({ payer: signer.publicKey, cblock, record: target.record, mint: target.deposit.mint, vault: pda(Buffer.from('vault'), target.deposit.mint.toBuffer()), destination: target.account.destination, refunded: pda(Buffer.from('refunded'), u64(Math.floor(target.sequence / 8192))), tokenProgram: target.account.tokenProgram, systemProgram: SystemProgram.programId }).instruction(),
+          ], async () => isRefunded(target.sequence), 'finalized')
+          const receipt = await store.get(`bridge:${programName}:refund:${target.sequence}`)
+          if (!receipt || receipt.state !== 'confirmed') throw new Error('Finalized refund journal receipt is missing.')
+          await completeRefund(target.sequence, receipt.signature)
+        } catch (error) { await deferRefund(target.row, error) }
+      }))
+      for (const result of results) if (result.status === 'rejected') throw result.reason
+    }))
+    for (const result of paid) if (result.status === 'rejected') throw result.reason
+  }
   async function closeCblock(cblock: PublicKey, slot: number) {
     await action('bridge_account_closed', `close-cblock:${cblock.toBase58()}`, { account: cblock.toBase58(), kind: 'cblock', cblock: slot }, async () => [await program.methods.closeCblock().accountsStrict({ payer: signer.publicKey, cblock }).instruction()], async commitment => !await account<Cblock>(solana, cblock, 'Cblock', commitment))
   }
@@ -447,6 +606,11 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
       }
       nextFeeBurnEpoch = cursor
     }
+    // Persist every refund-bearing proof independently of the smaller payout budgets. The
+    // discovery RPC publishes finalized records and may advance beyond this cycle's initial head.
+    const unscannedRefundCblock = latest.creditRefundFromSlot != null && finalizedSlot >= latest.creditRefundFromSlot
+      ? await saveRefunds(exact(row.savedRefundSequence, 'saved refund cursor')) : null
+    const unscannedRefundEpoch = unscannedRefundCblock === null ? null : Math.floor(unscannedRefundCblock * 4 / epochSlots)
     const outbound = await account<{ withdrawals: BN }>(acrux, pda(Buffer.from('outbound')), 'Outbound', 'finalized')
     const count = outbound ? exact(outbound.withdrawals, 'withdrawal count') : 0
     let next = exact(row.nextWithdrawalSequence, 'withdrawal cursor')
@@ -606,10 +770,25 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
       group.entries.push({ entry, index })
     }
     await paySelected(retries)
+    // Refunds have the same bounded fresh/retry phases, apart from withdrawals. Their record
+    // supplies the original depositor and amount, and the saved proof survives every retry.
+    await payRefunds(await db.bridgeRefund.findMany({
+      where: { program: programName, signature: null, attempts: 0, nextAttemptAt: { lte: new Date() } },
+      orderBy: { sequence: 'asc' }, take: config.maxNewWithdrawalsPerCycle,
+    }))
+    const refundNow = new Date()
+    const refundDue = [...await db.bridgeRefund.findMany({
+      where: { program: programName, signature: null, attempts: { gt: 0 }, nextAttemptAt: { lte: refundNow }, OR: [{ reason: null }, { reason: { not: BRIDGE_RECIPIENT_TOKEN_ACCOUNT_MISSING } }] },
+      orderBy: order, take: config.maxRetryWithdrawalsPerCycle,
+    }), ...await db.bridgeRefund.findMany({
+      where: { program: programName, signature: null, attempts: { gt: 0 }, nextAttemptAt: { lte: refundNow }, reason: BRIDGE_RECIPIENT_TOKEN_ACCOUNT_MISSING },
+      orderBy: order, take: config.maxAccountRetryWithdrawalsPerCycle,
+    })]
+    await payRefunds(refundDue)
     // Retire only a bounded number of intermediate receipts, after all payout phases. Actions
     // required by a handoff recover their own original bytes before this housekeeping runs.
     const pending = await db.keeperTransaction.findMany({
-      where: { state: 'signed', key: { startsWith: `bridge:${programName}:`, not: { startsWith: `bridge:${programName}:fee-burn:` } }, NOT: { key: { startsWith: `bridge:${programName}:release:` } } },
+      where: { state: 'signed', key: { startsWith: `bridge:${programName}:`, not: { startsWith: `bridge:${programName}:fee-burn:` } }, NOT: [{ key: { startsWith: `bridge:${programName}:release:` } }, { key: { startsWith: `bridge:${programName}:refund:` } }] },
       orderBy: [{ createdAt: 'asc' }, { key: 'asc' }], take: config.maxRetryWithdrawalsPerCycle,
     })
     const resumed = await Promise.allSettled(pending.map(async row => {
@@ -624,24 +803,25 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
       }
     }))
     for (const result of resumed) if (result.status === 'rejected') throw result.reason
-    // Keep only the accounts needed by recorded unpaid or not-yet-scanned withdrawals. A failed
-    // release in an old epoch must not stop unrelated cblocks and validator sets returning rent.
+    // Keep the accounts needed by recorded unpaid payouts or either unscanned suffix. A
+    // parked payout in an old epoch must not hold unrelated accounts and their rent.
     const unpaid = await db.bridgeUnpaidWithdrawal.findMany({ where: { program: programName }, select: { cblock: true, epoch: true } })
-    const keptCblocks = new Set(unpaid.map(row => exact(row.cblock, 'unpaid cblock')))
-    const keptEpochs = new Set(unpaid.map(row => exact(row.epoch, 'unpaid epoch')))
+    const refunds = await db.bridgeRefund.findMany({ where: { program: programName, signature: null }, select: { cblock: true, epoch: true } })
+    const keptCblocks = new Set([...unpaid, ...refunds].map(row => exact(row.cblock, 'unpaid cblock')))
+    const keptEpochs = new Set([...unpaid, ...refunds].map(row => exact(row.epoch, 'unpaid epoch')))
     const cblocks = await programAccounts<Cblock>('Cblock')
     for (const cblock of cblocks) {
       if (!cblock.address.equals(pda(Buffer.from('cblock'), Buffer.from(cblock.value.hash)))) throw new Error('Cblock PDA differs.')
       const slot = exact(cblock.value.slot, 'cblock slot')
       const pendingFeeBurn = nextFeeBurnEpoch !== null && Math.floor(slot * 4 / epochSlots) >= nextFeeBurnEpoch && (slot + 1) * 4 % epochSlots === 0
-      if (pendingFeeBurn || keptCblocks.has(slot) || unscannedCblock !== null && slot >= unscannedCblock) continue
+      if (pendingFeeBurn || keptCblocks.has(slot) || unscannedCblock !== null && slot >= unscannedCblock || unscannedRefundCblock !== null && slot >= unscannedRefundCblock) continue
       if (cblock.value.payer.equals(signer.publicKey)) await closeCblock(cblock.address, slot)
     }
     sets = await programAccounts<ValidatorSet>('ValidatorSet', 'finalized')
     const newestFinalizedEpoch = sets.length ? Math.max(...sets.map(set => exact(set.value.epoch, 'validator epoch'))) : null
     for (const set of sets) {
       const epoch = exact(set.value.epoch, 'validator epoch')
-      if (newestFinalizedEpoch === null || epoch + 1 >= newestFinalizedEpoch || epoch >= currentEpoch || nextFeeBurnEpoch !== null && epoch >= nextFeeBurnEpoch || keptEpochs.has(epoch) || unscannedEpoch !== null && epoch >= unscannedEpoch || !set.value.payer.equals(signer.publicKey)) continue
+      if (newestFinalizedEpoch === null || epoch + 1 >= newestFinalizedEpoch || epoch >= currentEpoch || nextFeeBurnEpoch !== null && epoch >= nextFeeBurnEpoch || keptEpochs.has(epoch) || unscannedEpoch !== null && epoch >= unscannedEpoch || unscannedRefundEpoch !== null && epoch >= unscannedRefundEpoch || !set.value.payer.equals(signer.publicKey)) continue
       await action('bridge_account_closed', `close-set:${epoch}`, { account: set.address.toBase58(), kind: 'validator_set', epoch }, async () => [await program.methods.closeValidatorSet().accountsStrict({ payer: signer.publicKey, set: set.address, newest: setPda(newestFinalizedEpoch) }).instruction()], async commitment => !await account<ValidatorSet>(solana, set.address, 'ValidatorSet', commitment))
     }
     await report(newestFinalizedEpoch === null ? {} : { lastHandedEpoch: BigInt(newestFinalizedEpoch) })

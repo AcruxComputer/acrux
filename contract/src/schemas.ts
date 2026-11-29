@@ -174,6 +174,8 @@ export const BridgeNative = z.object({
   reserveLamports: U64, creditedLamports: U64, withdrawnLamports: U64, circulatingLamports: U64,
   /** Cumulative native lamports committed in rounded FeeBurn entries, including burns waiting on Solana. */
   feeBurnedLamports: U64,
+  /** Native-mint base units authorized for return by finalized Acrux refund entries. */
+  refundedBaseUnits: BaseUnits.default('0'),
 })
 export type BridgeNative = z.infer<typeof BridgeNative>
 export const Bridge = z.object({
@@ -193,7 +195,7 @@ export const Bridge = z.object({
  * A deposit is `locked` on Solana, then `credited` on Acrux. A withdrawal is `burned` on Acrux, then
  * `certified` once Solana's light client certified its cblock, then `released` from the vault.
  */
-export const BridgeTransferStatus = openEnum(['locked', 'credited', 'burned', 'certified', 'released'])
+export const BridgeTransferStatus = openEnum(['locked', 'credited', 'burned', 'certified', 'released', 'skipped', 'refunded'])
 export const BridgeTransfer = z.object({
   kind: openEnum(['deposit', 'withdrawal']), sequence: Count, status: BridgeTransferStatus,
   solanaMint: Address, acruxMint: Address, amount: U64,
@@ -209,6 +211,9 @@ export const BridgeTransfer = z.object({
   releaseAccount: Address.nullable(),
   /** Last failed payout reason while the withdrawal remains unpaid. */
   releaseError: z.string().nullable(),
+  skipReason: z.string().nullable().optional(),
+  refundError: z.string().nullable().optional(),
+  refundSignature: Signature.nullable().optional(),
 })
 export const BridgeTransfers = page(BridgeTransfer)
 export const BridgeTransfersQuery = PageQuery.extend({ address: Address.optional(), kind: z.enum(['deposit', 'withdrawal']).optional() })

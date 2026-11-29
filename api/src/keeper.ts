@@ -33,6 +33,7 @@ async function main() {
     tickMs: 5_000,
     gate: async () => config.mint ? 'ready' : 'waiting',
     tick: () => scheduler.tick(),
+    successful: () => !!scheduler.health.buyback?.lastSuccessAt && !scheduler.health.buyback.failedSince,
     log: entry => log({ event: entry.event, task: 'buyback', error: 'KeeperError' }),
   })
   // Keep the existing one-off command scoped to the buyback; normal service startup runs both.
@@ -59,12 +60,26 @@ async function main() {
     tickMs: 5_000,
     gate: async () => bridgeConfig ? 'ready' : 'waiting',
     tick: () => bridgeScheduler.tick(),
+    successful: () => !!bridgeScheduler.health.bridge?.lastSuccessAt && !bridgeScheduler.health.bridge.failedSince,
     log: entry => log({ event: entry.event, task: 'bridge', error: 'KeeperError' }),
   })
   const port = Number(process.env.PORT || 4920)
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be a TCP port.')
-  const app = new Hono().get('/health', c => c.json({ ...runtime.health, mint: config.mint?.toBase58() ?? null, wallet: config.wallet.toBase58(), dryRun: config.dryRun,
-    bridge: { ...bridgeRuntime.health, program: bridgeConfig?.program.toBase58() ?? null, wallet: bridgeSigner?.publicKey.toBase58() ?? null } }))
+  const app = new Hono().get('/health', async c => {
+    const program = bridgeConfig?.program.toBase58()
+    try {
+      const [unfinishedCycles, unpaidWithdrawals, unpaidRefunds] = await Promise.all([
+        config.mint ? database.db.buybackCycle.count({ where: { wallet: config.wallet.toBase58(), mint: config.mint.toBase58(), state: { not: 'done' } } }) : 0,
+        program ? database.db.bridgeUnpaidWithdrawal.count({ where: { program } }) : 0,
+        program ? database.db.bridgeRefund.count({ where: { program, signature: null } }) : 0,
+      ])
+      const unavailable = [runtime.health, bridgeRuntime.health].some(role => ['starting', 'stopping', 'degraded'].includes(role.status))
+      return c.json({ ...runtime.health, ...scheduler.health.buyback, unfinishedCycles, mint: config.mint?.toBase58() ?? null, wallet: config.wallet.toBase58(), dryRun: config.dryRun,
+        bridge: { ...bridgeRuntime.health, ...bridgeScheduler.health.bridge, unpaidWithdrawals, unpaidRefunds, program: program ?? null, wallet: bridgeSigner?.publicKey.toBase58() ?? null } }, unavailable ? 503 : 200)
+    } catch {
+      return c.json({ status: 'degraded', reason: 'Accounting database unavailable.' }, 503)
+    }
+  })
   const serving = serve(app, { host: process.env.HOST || '127.0.0.1', port, close: async () => { await Promise.all([runtime.stop(), bridgeRuntime.stop()]); await database.close() } })
   void Promise.all([runtime.run(), bridgeRuntime.run()]).catch(async () => { await serving.shutdown(); process.exitCode = 1 })
   log({ event: 'buyback_started', status: config.mint ? 'live' : 'waiting', wallet: config.wallet.toBase58(), mint: config.mint?.toBase58() ?? null, dryRun: config.dryRun })

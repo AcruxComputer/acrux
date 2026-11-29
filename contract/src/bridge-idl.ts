@@ -1055,6 +1055,135 @@ export const ACRUX_BRIDGE_IDL = {
    ]
   },
   {
+   "name": "refund",
+   "docs": [
+    "On Solana: returns a skipped deposit to its depositor's associated token account. Acrux's",
+    "certified outbox names the sequence; the existing Solana record fixes who and what is paid."
+   ],
+   "discriminator": [
+    2,
+    96,
+    183,
+    251,
+    63,
+    208,
+    46,
+    46
+   ],
+   "accounts": [
+    {
+     "name": "payer",
+     "writable": true,
+     "signer": true
+    },
+    {
+     "name": "cblock",
+     "pda": {
+      "seeds": [
+       {
+        "kind": "const",
+        "value": [
+         99,
+         98,
+         108,
+         111,
+         99,
+         107
+        ]
+       },
+       {
+        "kind": "account",
+        "path": "cblock.hash",
+        "account": "Cblock"
+       }
+      ]
+     }
+    },
+    {
+     "name": "record",
+     "pda": {
+      "seeds": [
+       {
+        "kind": "const",
+        "value": [
+         100,
+         101,
+         112,
+         111,
+         115,
+         105,
+         116
+        ]
+       },
+       {
+        "kind": "arg",
+        "path": "sequence"
+       }
+      ]
+     }
+    },
+    {
+     "name": "mint",
+     "relations": [
+      "record"
+     ]
+    },
+    {
+     "name": "vault",
+     "writable": true,
+     "pda": {
+      "seeds": [
+       {
+        "kind": "const",
+        "value": [
+         118,
+         97,
+         117,
+         108,
+         116
+        ]
+       },
+       {
+        "kind": "account",
+        "path": "mint"
+       }
+      ]
+     }
+    },
+    {
+     "name": "destination",
+     "writable": true
+    },
+    {
+     "name": "refunded",
+     "writable": true
+    },
+    {
+     "name": "token_program"
+    },
+    {
+     "name": "system_program",
+     "address": "11111111111111111111111111111111"
+    }
+   ],
+   "args": [
+    {
+     "name": "sequence",
+     "type": "u64"
+    },
+    {
+     "name": "proof",
+     "type": {
+      "vec": {
+       "defined": {
+        "name": "ProofNode"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
    "name": "release",
    "docs": [
     "On Solana: pays a withdrawal out of the mint's vault to `recipient`'s token account, proven",
@@ -1569,6 +1698,19 @@ export const ACRUX_BRIDGE_IDL = {
    ]
   },
   {
+   "name": "Refunded",
+   "discriminator": [
+    208,
+    33,
+    131,
+    91,
+    245,
+    227,
+    24,
+    89
+   ]
+  },
+  {
    "name": "Released",
    "discriminator": [
     200,
@@ -1723,6 +1865,16 @@ export const ACRUX_BRIDGE_IDL = {
    "code": 6019,
    "name": "WrongFeeBurnMint",
    "msg": "Fee burns use the immutable configured native mint."
+  },
+  {
+   "code": 6020,
+   "name": "AlreadyRefunded",
+   "msg": "This deposit has already been refunded."
+  },
+  {
+   "code": 6021,
+   "name": "BadRefundDestination",
+   "msg": "A refund goes to the depositor's associated token account."
   }
  ],
  "types": [
@@ -2049,6 +2201,33 @@ export const ACRUX_BRIDGE_IDL = {
        "array": [
         "u8",
         32
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "Refunded",
+   "docs": [
+    "On Solana: replay guards for 8,192 deposit refunds, at `[\"refunded\", sequence / 8192]`."
+   ],
+   "type": {
+    "kind": "struct",
+    "fields": [
+     {
+      "name": "bucket",
+      "type": "u64"
+     },
+     {
+      "name": "bits",
+      "docs": [
+       "Low bit first within each byte; a bit is set only after the refund succeeds."
+      ],
+      "type": {
+       "array": [
+        "u8",
+        1024
        ]
       }
      }

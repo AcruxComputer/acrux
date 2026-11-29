@@ -47,6 +47,7 @@ async function cycle(lamports) {
   const sequenceOf = where => Number(where.program_sequence.sequence)
   const due = (row, where) => row.nextAttemptAt <= where.nextAttemptAt.lte && (where.reason === undefined || row.reason === where.reason) && (!where.OR || where.OR.some(c => c.reason === null ? row.reason === null : row.reason !== c.reason.not))
   const db = {
+  bridgeRefund: { findMany: async () => [] },
     bridgeRelayerState: { upsert: async ({ update }) => Object.assign(state, update), findUniqueOrThrow: async () => state, findUnique: async () => state, update: async ({ data }) => Object.assign(state, data) },
     bridgeSavedCblockProof: {
       findUnique: async ({ where }) => saved.get(Number(where.program_cblock.cblock)) ?? null,

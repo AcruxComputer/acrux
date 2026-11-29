@@ -17,7 +17,7 @@ import { clientIp, createWindows } from './engines/server/limits.js'
 import { env } from './config.js'
 import { connectDatabase } from './db.js'
 import { NodeLab } from './node-lab.js'
-import { RegistryIndexer, acruxStake, hubView, memberView, regionOf, solanaStake, type Chain } from './registry.js'
+import { RegistryIndexer, hubView, memberView, regionOf, type Chain } from './registry.js'
 import { schedulePreview } from './schedule.js'
 import { readBuyback } from './buyback/read.js'
 import { createBurnReader, mountBurnRoutes, readNodeFeeBurns } from './burn.js'
@@ -47,8 +47,8 @@ export function createNodeApi() {
   // The Hub Registry on both chains: Acrux's own, read through its Solana-compatible RPC every
   // two seconds, and Solana mainnet's, within the shared RPC budget.
   const registries: Record<Chain, RegistryIndexer> = {
-    acrux: new RegistryIndexer(db, 'acrux', env.GATEWAY_RPC_URL, env.REGISTRY_PROGRAM_ID!, 2000, acruxStake(env.GATEWAY_RPC_URL), 'acrux'),
-    solana: new RegistryIndexer(db, 'solana', env.SOLANA_RPC_URL, env.REGISTRY_PROGRAM_ID!, env.REGISTRY_POLL_SECONDS * 1000, solanaStake(), env.REGISTRY_CLUSTER),
+    acrux: new RegistryIndexer(db, 'acrux', env.GATEWAY_RPC_URL, env.REGISTRY_PROGRAM_ID!, 2000, 'acrux'),
+    solana: new RegistryIndexer(db, 'solana', env.SOLANA_RPC_URL, env.REGISTRY_PROGRAM_ID!, env.REGISTRY_POLL_SECONDS * 1000, env.REGISTRY_CLUSTER),
   }
   const lab = new NodeLab(db)
   const hashExchange = createHashExchangeReader(env.GATEWAY_INTERNAL_URL)
@@ -101,7 +101,11 @@ export function createNodeApi() {
   // The bridge, read from both chains.
   const bridge = new BridgeReader(env.BRIDGE_PROGRAM_ID || undefined, env.BRIDGE_FROM_SLOT === '' ? null : env.BRIDGE_FROM_SLOT, env.SOLANA_RPC_URL, env.GATEWAY_RPC_URL, env.BRIDGE_POLL_SECONDS * 1000)
   bridge.start()
-  app.get('/v1/bridge', async c => c.json({ ...bridge.overview(), relayer: await readBridgeRelayer(db, bridge.program?.toBase58() ?? null) }))
+  app.get('/v1/bridge', async c => {
+    const relayer = await readBridgeRelayer(db, bridge.program?.toBase58() ?? null)
+    const view = bridge.overview()
+    return c.json({ ...view, lightClient: { ...view.lightClient, latestCertified: await bridge.latestCertified(db, relayer?.lastCblock ?? null) }, relayer })
+  })
   app.get('/v1/bridge/transfers', async c => c.json(await readBridgeTransfers(db, bridge, readQuery(c, BridgeTransfersQuery))))
   // Mainnet replay, as scripts/replay-load.mjs recorded it with `acrux replay --json`.
   app.get('/v1/replay', async c => c.json(await readReplayRange(db, readQuery(c, ReplayQuery))))
@@ -160,7 +164,7 @@ export function createNodeApi() {
     const hubs = (await hubRows(chain)).filter(row => registries[chain].hubActivation(row.code)?.active !== false).map(row => ({ code: row.code, region: regionOf(row.latitude, row.longitude),
       members: row.members.filter(m => BigInt(m.proposerStakeLamports.toString()) > 0n).map(m => ({ identity: m.identity, stake: Number(BigInt(m.stakeLamports.toString()) / 1_000n),
         ...(m.validatorKind === 'genesis' || m.validatorKind === 'external' ? { validatorKind: m.validatorKind as 'genesis' | 'external' } : {}) })) }))
-    return c.json(await schedulePreview(epoch, hubs, Number(registries[chain].stake.total() / 1_000n)))
+    return c.json(await schedulePreview(epoch, hubs, Number(registries[chain].totalStake / 1_000n)))
   })
 
   app.get('/v1/facts', async c => {
@@ -293,7 +297,7 @@ export function createNodeApi() {
     const input = await readJson(c, LabRunRequest)
     const retryAfterSeconds = labWindows(clientIp(c), 'lab', env.LAB_RUNS_PER_IP_HOUR)
     if (retryAfterSeconds !== null) fail('RATE_LIMITED', 'This address has started its lab runs for the hour.', { retryable: true, retryAfterSeconds, stage: 'validation' })
-    if (lab.pending >= env.LAB_QUEUE_MAX) fail('RATE_LIMITED', 'The Fault Lab queue is full; try again in a minute.', { retryable: true, retryAfterSeconds: 60, stage: 'validation' })
+    if (await lab.pending() >= env.LAB_QUEUE_MAX) fail('RATE_LIMITED', 'The Fault Lab queue is full; try again in a minute.', { retryable: true, retryAfterSeconds: 60, stage: 'validation' })
     return c.json(await lab.start(input.scenario, input.seed ?? lab.scenario(input.scenario).seed, input.protocol), 201)
   })
   const readRun = async (id: string) => {
@@ -321,7 +325,13 @@ export function createNodeApi() {
         let sent = last
         for (const event of await lab.events(id)) if (event.sequence > sent) { await send(event); sent = event.sequence }
         const finished = async () => ['done', 'failed_to_start'].includes((await readRun(id)).status)
-        while (!stopped && !(queue.length === 0 && await finished())) {
+        while (!stopped) {
+          // Another replica may own the runner. Replay its durable events before ending the stream.
+          if (!queue.length) {
+            const terminal = await finished()
+            for (const event of await lab.events(id, sent)) { await send(event); sent = event.sequence }
+            if (terminal) break
+          }
           const event = queue.shift()
           if (event) { if (event.sequence > sent) { await send(event); sent = event.sequence } continue }
           await new Promise<void>(resolve => { wake = resolve; setTimeout(resolve, 1000) })
@@ -329,5 +339,5 @@ export function createNodeApi() {
       } finally { stop() }
     })
   })
-  return { app, close: async () => { registries.acrux.stop(); registries.solana.stop(); await database.close() } }
+  return { app, close: async () => { await Promise.all([registries.acrux.stop(), registries.solana.stop(), bridge.stop(), lab.close()]); await database.close() } }
 }

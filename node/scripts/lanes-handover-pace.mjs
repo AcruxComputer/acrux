@@ -1,7 +1,7 @@
 // R24: two fresh nets (today/lanes), each 15 s warmup + 60 s measurement, then 12 lab runs.
 // Windows smoke: node node/scripts/lanes-handover-pace.mjs --binary node/target/release/acrux.exe
 // Linux decision: docker run --rm --network none --mount type=bind,source=<absolute-backend>,target=/backend -w /backend node:22-bookworm-slim node node/scripts/lanes-handover-pace.mjs --binary /backend/dist-pack/acrux-linux-0.4.35/acrux
-// No Solana validator; only an empty deposit source is mocked. Default traffic stays on.
+// No WSL or Solana validator; only an empty deposit source is mocked. Default traffic stays on.
 // Allow 5-7 min. Owns TCP 5041..5044, QUIC 5062..5074 and one unique node/target directory.
 // Both nets share bridge/domain/identity settings; only lanesFromSlot changes. Read slot views
 // after each measured interval. Windows numbers are smoke evidence, not the Linux result.

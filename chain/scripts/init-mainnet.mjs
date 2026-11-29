@@ -1,6 +1,6 @@
 // Initializes the Hub Registry on mainnet once the program is deployed. Idempotent: an existing
 // registry is printed and left alone. Reads only mainnet names; never the local .env.
-//   RPC_URL               a mainnet RPC URL
+//   RPC_URL               the keyed mainnet RPC (the shared Helius URL)
 //   AUTHORITY_KEYPAIR     the program's upgrade authority, which alone may initialize
 //   FEE_DESTINATION       where sweep_fees sends the registry's fees
 //   REGISTRATION_FEE_BPS  the registration fee, basis points of the deposit (the owner's rate)

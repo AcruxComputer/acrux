@@ -47,3 +47,18 @@ const restarted = createJournal({ connection: {
 await assert.rejects(restarted.follow(row.key), /expired/)
 assert.equal(row.state, 'expired')
 console.log('PASS fork recovery: original bytes survive confirmation/restart; replacement waits for proven expiry')
+
+// A provisional failure may finalize differently. Follow the same signature until then.
+row.state = 'signed'
+const provisional = [
+  { slot: 15, err: { InstructionError: [0, 'Custom'] }, confirmationStatus: 'confirmed' },
+  { slot: 16, err: null, confirmationStatus: 'finalized' },
+]
+const followFailure = createJournal({ connection: {
+  getSignatureStatuses: async () => ({ value: [provisional.shift()] }),
+  getTransaction: async () => null,
+}, signer: {}, store: wrapped, followMs: 5000 })
+assert.equal(await followFailure.follow(row.key), 'confirmed')
+assert.equal(row.state, 'signed')
+assert.equal(provisional.length, 0)
+console.log('PASS a provisional failure does not retire bridge bytes')

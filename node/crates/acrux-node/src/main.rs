@@ -148,12 +148,18 @@ enum NodeCommand {
         peer_address: Option<String>,
     },
     /// Follows a net from its latest finalized cblock: decrypts, merges and re-executes every
-    /// finalized slot and checks the state hashes against the net's and its certificates.
+    /// finalized slot and compares state hashes with the selected gateway.
     Follow {
         url: String,
         /// The net's genesis, for its programs.
         #[arg(long, default_value = "../chain/genesis/acrux-net.json")]
         genesis: String,
+        /// Start from an independently obtained getExecutionSnapshot result.
+        #[arg(long, requires = "checkpoint_sha256")]
+        checkpoint: Option<std::path::PathBuf>,
+        /// SHA-256 of the exact checkpoint file, obtained from a trusted operator.
+        #[arg(long, requires = "checkpoint")]
+        checkpoint_sha256: Option<String>,
     },
 }
 #[derive(Subcommand)]
@@ -291,7 +297,7 @@ async fn run() -> anyhow::Result<()> {
         Command::Identities { out } => return cli::identities(&out),
         Command::Replay { block, rpc, slot, save, rows, json } => return acrux_node::replay::run(block.as_deref(), rpc.as_deref(), slot, save.as_deref(), rows, json.as_deref()).await,
         Command::Send { rpc, keypair, to, lamports, n, t, priority } => return cli::send(&rpc, &keypair, &to, lamports, n, t, priority).await,
-        Command::Node { command: NodeCommand::Follow { url, genesis } } => return cli::follow(&url, &genesis).await,
+        Command::Node { command: NodeCommand::Follow { url, genesis, checkpoint, checkpoint_sha256 } } => return cli::follow(&url, &genesis, checkpoint.as_deref().zip(checkpoint_sha256.as_deref())).await,
         Command::Rule { command: RuleCommand::Vote { rpc, identity, set, min_version } } => return cli::rule_vote(&rpc, &identity, &set, &min_version).await,
         Command::Node { command: NodeCommand::Propose { hub, identity, net, genesis, rpc_port, metrics_port, peer_port, peer_address } } => return acrux_node::propose::run(&net, &hub, &identity, &genesis, rpc_port, metrics_port, peer_port, peer_address).await,
         Command::Net { command: NetCommand::Import { url, store, genesis } } => return cli::import(&url, &store, &genesis).await,

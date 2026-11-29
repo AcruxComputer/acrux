@@ -150,8 +150,15 @@ test('M2 validator seed: only the authority seeds the configured first epoch, on
   const stranger = Keypair.generate()
   await sendAndConfirmTransaction(connection, new Transaction().add(SystemProgram.transfer({ fromPubkey: depositor.publicKey, toPubkey: stranger.publicKey, lamports: LAMPORTS_PER_SOL })), [depositor])
   await assert.rejects(program.methods.initValidatorSet(new anchor.BN(0), asSet(validators)).accounts({ authority: stranger.publicKey }).signers([stranger]).rpc())
-  const seed = (epoch) => program.methods.initValidatorSet(new anchor.BN(epoch), asSet(validators)).accounts({ authority: authority.publicKey, bridge }).signers([authority]).rpc()
+  const seed = (epoch, list = validators) => program.methods.initValidatorSet(new anchor.BN(epoch), asSet(list)).accounts({ authority: authority.publicKey, bridge }).signers([authority]).rpc()
   await assert.rejects(seed(9), err => err.error?.errorCode?.code === 'AlreadySeeded')
+  for (const invalid of [
+    [{ ...validators[0], stake: 0 }],
+    [validators[0], validators[0]],
+    [{ ...validators[0], stake: '18446744073709551615' }, validators[1]],
+  ]) {
+    await assert.rejects(seed(0, invalid), err => err.error?.errorCode?.code === 'BadSet')
+  }
   await seed(0)
   assert.equal((await program.account.bridge.fetch(bridge)).seeded, true)
   await assert.rejects(seed(0))
@@ -194,6 +201,47 @@ test('light client: 60% of the stake in Finalize votes certifies, and hands the 
   await handOff(1, validators, outboxProof(outbox, 0))
   const next = await program.account.validatorSet.fetch(setOf(1))
   assert.deepEqual([next.epoch.toNumber(), next.total.toNumber(), next.validators.length], [1, 100, 3])
+})
+
+test('refund: a certified skipped deposit pays its depositor once, only for the named sequence', async () => {
+  const sequence = 1
+  const leaves = [setEntry(1, validators), Buffer.concat([Buffer.from([3, 0, 0, 0]), u64(sequence)])]
+  const refundRoot = sha256(sha256(leaves[0]), sha256(leaves[1]))
+  const at = slot + 2
+  const refundPreimage = Buffer.concat([u64(at), Buffer.from('a skipped deposit refund')])
+  const refundHash = sha256(refundPreimage, refundRoot)
+  const cblock = cblockOf(refundHash)
+  const refunded = pda(Buffer.from('refunded'), u64(0))
+  const refund = (namedSequence, destination = source) => program.methods.refund(new anchor.BN(namedSequence), outboxProof(leaves, 1)).accountsStrict({
+    payer: depositor.publicKey, cblock, record: recordOf(namedSequence), mint, vault: vaultOf(mint), destination,
+    refunded, tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
+  }).rpc()
+  await program.methods.postCblock([...refundHash], [...refundRoot], refundPreimage).accountsStrict({
+    payer: depositor.publicKey, bridge, cblock, systemProgram: SystemProgram.programId,
+  }).rpc()
+  await assert.rejects(refund(sequence), err => err.error?.errorCode?.code === 'NotCertified')
+  assert.equal(await connection.getAccountInfo(refunded), null)
+  const signed = [0, 1].map(v => {
+    const message = voteMessage(chainId, v, at, refundHash, 'finalize')
+    return { key: validators[v].key, signature: sign(null, message, validators[v].privateKey), message }
+  })
+  await attest(signed, refundHash)
+  await assert.rejects(refund(0), err => err.error?.errorCode?.code === 'BadProof')
+  const another = (await getOrCreateAssociatedTokenAccount(connection, depositor, mint, Keypair.generate().publicKey)).address
+  await assert.rejects(refund(sequence, another))
+  const vaultBefore = (await getAccount(connection, vaultOf(mint))).amount
+  const sourceBefore = (await getAccount(connection, source)).amount
+  const supplyBefore = (await getMint(connection, mint)).supply
+  await refund(sequence)
+  assert.equal((await getAccount(connection, source)).amount - sourceBefore, 500_000_000n)
+  assert.equal(vaultBefore - (await getAccount(connection, vaultOf(mint))).amount, 500_000_000n)
+  assert.equal((await getMint(connection, mint)).supply, supplyBefore)
+  const bitmap = await program.account.refunded.fetch(refunded)
+  assert.equal(bitmap.bucket.toNumber(), 0)
+  assert.equal(bitmap.bits[0], 1 << sequence)
+  assert.equal((await program.account.depositRecord.fetch(recordOf(sequence))).amount.toString(), '500000000')
+  await assert.rejects(refund(sequence), err => err.error?.errorCode?.code === 'AlreadyRefunded')
+  assert.equal((await getAccount(connection, source)).amount, sourceBefore + 500_000_000n)
 })
 
 // A withdrawal burned on Acrux, in the outbox of another cblock of epoch 0.

@@ -1,10 +1,18 @@
 **/node_modules
+**/.work
+**/.v1-work
+**/keys
+**/.ledger
+**/*-keypair.json
 **/.env
 **/.env.*
 **/*.log
-**/dist
 node/target
+node/reports
+fixtures
+docs
 sdk
+contract
 chain/node_modules
 chain/.ledger
 chain/keys
@@ -13,3 +21,4 @@ chain/target/*
 chain/target/deploy/*
 !chain/target/deploy/demo_pool.so
 !chain/target/deploy/hub_registry.so
+api/dist

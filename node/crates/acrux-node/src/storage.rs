@@ -55,8 +55,17 @@ impl Store {
                 let(slot,key)=written.pop_front().unwrap();
                 if latest.get(&key)==Some(&slot){latest.remove(&key);expired.push(key);}
             }
-            self.put_many(&batch)?;
-            self.delete_many(&expired)?;
+            let mut delay = std::time::Duration::from_millis(100);
+            loop {
+                match self.put_many(&batch).and_then(|_| self.delete_many(&expired)) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        tracing::warn!(%error, ?delay, "projection storage unavailable; retaining current batch");
+                        std::thread::sleep(delay);
+                        delay = (delay * 2).min(std::time::Duration::from_secs(5));
+                    }
+                }
+            }
             batch.clear();
         }
         Ok(())

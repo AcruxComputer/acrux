@@ -3,6 +3,7 @@
 import { spawn } from 'node:child_process'
 import type { SchedulePreview } from '@acrux/contract'
 import { env } from './config.js'
+import { nodeChildEnvironment } from './child-env.js'
 
 type HubInput = { code: string; region: string; members: { identity: string; stake: number; validatorKind?: 'genesis' | 'external' }[] }
 type HubStake = { code: string; region: string; cap: number; stake: number; members: { identity: string; stake: number; proposerStake: number; capped: boolean }[] }
@@ -14,7 +15,7 @@ export const SCHEDULE_SEED = 'acrux-schedule-v1'
 
 function run(input: object): Promise<{ hubStakes: HubStake[]; schedule: NodeSchedule | null }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(env.ACRUX_BIN, ['schedule'], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(env.ACRUX_BIN, ['schedule'], { env: nodeChildEnvironment(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
     let out = '', err = ''
     child.stdout.on('data', d => { out += d })
     child.stderr.on('data', d => { err += d })

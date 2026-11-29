@@ -4,15 +4,17 @@ The Solana programs of Acrux, in one Anchor 0.31.1 workspace.
 
 | Program | Runs on | Id |
 |---|---|---|
-| `hub_registry` | Solana (local validator now, mainnet next) | `ABjgHL8TcjxUjx6vfwsVQyvxiXR6pFgMkeESgwK6CbDm` |
+| `hub_registry` | Solana and Acrux Net | `ABjgHL8TcjxUjx6vfwsVQyvxiXR6pFgMkeESgwK6CbDm` |
+| `acrux_bridge` | Solana settlement and the Acrux Net bridge placement | `EDm6HxGArNEgGfWRZwvj42f4euc9oPQWVUwUbkK3PEe5` |
 | `demo_pool` | Acrux Net (the node's embedded SVM) | `CUBR9LNdTwxwp5ARBQj1EopfuH8dr8u4i7DsXcb8HbHN` |
 
 | Path | Holds |
 |---|---|
-| `programs/hub_registry/`, `programs/demo_pool/` | program sources |
+| `programs/` | Rust sources for all three programs |
+| `target/deploy/*.so` | the built programs (SBPF v0) |
+| `target/idl/*.json`, `target/types/*.ts` | the IDLs and their TypeScript types |
 | `genesis/acrux-net.json` | Acrux Net genesis accounts for the demo pool |
-| `scripts/validator.sh`, `scripts/init-localnet.mjs` | the local validator and the registry initialized on it |
-| `scripts/init-mainnet.mjs` | `initialize` on mainnet with the production values |
+| `scripts/localnet.ps1` | the local validator with the registry initialized |
 | `scripts/registry.mjs` | registry PDAs, the local configuration, `initialize` |
 | `scripts/genesis.mjs`, `scripts/dev-keys.mjs` | the genesis writer and the development keys |
 | `tests/` | the tests and their runner |
@@ -20,19 +22,14 @@ The Solana programs of Acrux, in one Anchor 0.31.1 workspace.
 ## Build
 
 ```
-npm install
-node scripts/dev-keys.mjs
-mkdir -p target/deploy
-solana-keygen new --no-bip39-passphrase -o keys/hub_registry-keypair.json   # once; or bring the deployed program's keypair
-cp keys/hub_registry-keypair.json target/deploy/hub_registry-keypair.json
-cp keys/dev/demo-pool-program.json target/deploy/demo_pool-keypair.json
+npm ci
 anchor build --no-idl -- --arch v0
 anchor idl build -p hub_registry -o target/idl/hub_registry.json -t target/types/hub_registry.ts
 anchor idl build -p demo_pool -o target/idl/demo_pool.json -t target/types/demo_pool.ts
-node scripts/genesis.mjs
+anchor idl build -p acrux_bridge -o target/idl/acrux_bridge.json -t target/types/acrux_bridge.ts
 ```
 
-Toolchain: anchor-cli 0.31.1, cargo-build-sbf 4.4.0 with platform-tools v1.57. The build writes the programs (SBPF v0) to `target/deploy/` and the IDLs and their TypeScript types to `target/idl/` and `target/types/`; the scripts, the tests and the host images read them from there.
+Toolchain: anchor-cli 0.31.1, cargo-build-sbf 4.4.0 with platform-tools v1.57. The binaries in `target/deploy/` are the ones the tests ran.
 
 ## Test
 
@@ -40,16 +37,19 @@ Toolchain: anchor-cli 0.31.1, cargo-build-sbf 4.4.0 with platform-tools v1.57. T
 npm test
 ```
 
-`tests/run.mjs` starts `solana-test-validator` with 32-slot epochs, `hub_registry` as an upgradeable program, `demo_pool` and the accounts of `genesis/acrux-net.json` loaded, runs both test files against it, then stops the validator it started and removes `.ledger/`. One file alone: `node tests/run.mjs tests/demo_pool.test.mjs`.
+`tests/run.mjs` creates a fresh WSL validator for the registry suite and a second for the pool and bridge suites. Each uses 32-slot epochs and a temporary ledger under `target/`. The runner checks the validator identity and removes its ledger after a passing suite. To run the pool checks alone, use `node tests/run.mjs tests/demo_pool.test.mjs`.
+
+Set `ACRUX_TEST_RPC_PORT` to select the validator's RPC port. Reserve that port and the next 25 for its WebSocket, faucet, gossip and peer sockets. The default RPC port is 4990. The separate Acrux gateway check runs with `node scripts/rpc-account-reads-check.mjs http://127.0.0.1:4930` against a node started with this workspace's development genesis. It signs a local payment using the published development faucet key.
 
 ## Local validator
 
 ```
-bash scripts/validator.sh .ledger 75 &
-node scripts/init-localnet.mjs
+powershell -ExecutionPolicy Bypass -File scripts\localnet.ps1
+powershell -ExecutionPolicy Bypass -File scripts\localnet.ps1 -SlotsPerEpoch 150
+powershell -ExecutionPolicy Bypass -File scripts\localnet.ps1 -Stop
 ```
 
-`init-localnet.mjs` waits for the validator, initializes the registry and prints the RPC URL, the program id, the registry and fee vault addresses and the configuration. Every start is a new chain (Agave 2.3.13, on 127.0.0.1).
+Start prints the RPC URL, the program id, the registry and fee vault addresses and the configuration. Every start is a new chain. The validator runs in WSL (Agave 2.3.13) and is reached from Windows on 127.0.0.1.
 
 | Port | Use |
 |---|---|
@@ -59,9 +59,9 @@ node scripts/init-localnet.mjs
 | 4993 | gossip |
 | 4994 to 5015 | dynamic range |
 
-State is in `.ledger/`: `ledger/`, `validator.log` and `validator.pid`.
+State is in `.ledger/`: `ledger/`, `validator.log`, `validator.pid` (the validator's PID inside WSL) and `wsl.pid` (the `wsl.exe` process holding it).
 
-Epochs are 75 slots (about 30 s) with the second argument above, so a join turns effective and a hub turns releasable while someone watches. The registry is initialized with the local values: deposit 1 SOL, registration fee 500 bps, cooldown 1 epoch, inactivity 4 epochs, n_min 4, codes of 3 to 8 capitals.
+Epochs are 75 slots (about 30 s) unless `-SlotsPerEpoch` says otherwise, so a join turns effective and a hub turns releasable while someone watches. The registry is initialized with the local values: deposit 1 SOL, registration fee 500 bps, cooldown 1 epoch, inactivity 4 epochs, n_min 4, codes of 3 to 8 capitals.
 
 Local SOL: the genesis lamports are on the `local-authority` development key, and the faucet answers `solana airdrop -u http://127.0.0.1:4990 <amount> <address>`.
 
@@ -115,7 +115,7 @@ Every instruction but `initialize` emits an event by self CPI (`HubRegistered`, 
 
 ### Mainnet
 
-The program id is the public key of `keys/hub_registry-keypair.json` and is built into the binary. Deploy with `solana program deploy --program-id keys/hub_registry-keypair.json target/deploy/hub_registry.so`, then `initialize` with `scripts/init-mainnet.mjs` (its header lists the variables).
+The program id is the public key of `keys/hub_registry-keypair.json` and is built into the binary. Deploy and `initialize` follow `backend/docs/solana-build/deploy.md`.
 
 ## demo_pool
 
@@ -198,7 +198,7 @@ The eight accounts: the two mints, the pool, its two vaults, the faucet's system
 
 ## Keys
 
-All keys under `keys/` are local only and never committed.
+All keys under `keys/` are local only.
 
 - `keys/dev/*.json` derive from the published development seed `acrux-dev-seed-v1` (`keypair = ed25519 from sha256(seed + "/" + label)`, rewritten by `node scripts/dev-keys.mjs`). They only ever hold local test funds: the demo pool's program id, the two mints, the mint authority, the faucet, and the local validator's authority and fee destination.
 - `keys/hub_registry-keypair.json` is the program keypair of `hub_registry`, generated at random and kept out of version control. Its public key is the program id on every cluster.
@@ -218,4 +218,5 @@ The Bridge prefix and Withdrawal layout retain their offsets. Released bitmaps
 cover 8,192 sequences each and never close. Initialization requires the program
 upgrade authority through ProgramData and fixes the first epoch and chain tag;
 seeding is allowed once. Every deposit requires an authority-admitted mint.
-The keeper releases pending withdrawals before retiring old sets.
+The keeper releases pending withdrawals before retiring old sets. Its setup,
+proof retention and monthly SOL arithmetic are in [the relayer report](../docs/bridge-relayer.md).

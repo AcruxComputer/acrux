@@ -1,5 +1,5 @@
 // R23 / Build 6 step 6: lanes activation across hosted validators, followers and one outside member.
-// Operator-run only, against a fresh local Solana validator at 4990 already loaded with the unchanged native bridge.
+// Operator-run only, against a FRESH WSL validator at 4990 already loaded with the unchanged native bridge.
 // This script never deploys, starts, resets or stops that validator. It owns only its Acrux processes,
 // TCP 5041..5043/5076 and QUIC 5062..5074, and cleans its unique node/target directory.
 // Example from backend/chain (private LOCAL-check ACRUX_IDENTITY_SEED required):
@@ -93,13 +93,13 @@ function ownNet() {
   if (observer && (observer.exitCode !== null || observer.signalCode !== null)) throw new Error(`The outside observer exited: ${observerTail.slice(-6000)}`)
   if (follower && (follower.exitCode !== null || follower.signalCode !== null)) throw new Error(`The RPC follower exited: ${followerTail.slice(-6000)}`)
 }
-async function until(label, seconds, read) {
+async function until(label, seconds, read, pollMs = 500) {
   const deadline = Date.now() + seconds * 1000
   while (Date.now() < deadline) {
     ownNet()
     const value = await read()
     if (value) return value
-    await pause(500)
+    await pause(pollMs)
   }
   throw new Error(`${label}: deadline exceeded after ${seconds}s.`)
 }
@@ -386,21 +386,44 @@ try {
     return { view, agreement }
   }
   async function outsidePayment(after) {
+    const outside = connection('http://127.0.0.1:5076')
+    const recipient = Keypair.generate().publicKey, rent = await acrux.getMinimumBalanceForRentExemption(0)
+    let pending
     const drawn = await until(`An admitted outside block ${after ? 'after' : 'before'} lanes activation`, 120, async () => {
-      const window = await rpc('getCurrentWindow'), proposer = window.proposers.find(proposer => proposer.identity === holder.publicKey.toBase58())
-      const latest = await acrux.getSlot('processed')
-      if (!proposer || latest < window.firstSlot || window.lastSlot - latest < 8) return false
+      const [window, clock] = await Promise.all([
+        rpc('getCurrentWindow'),
+        fetchBounded('http://127.0.0.1:5076', { method:'POST', headers:{'content-type':'application/json'},
+          body:JSON.stringify({jsonrpc:'2.0',id:1,method:'getLatestBlockhash',params:{}}) }).then(r=>r.json()).then(r=>r.result).catch(error=>{
+          if (error.cause?.code !== 'ECONNREFUSED') throw error
+          return null
+        }),
+      ])
+      const proposer = window.proposers.find(p => p.identity === holder.publicKey.toBase58())
+      if (!proposer || !clock || clock.startedSlot < window.firstSlot || clock.startedSlot > window.firstSlot + 4) return false
       if (!after && window.lastSlot >= lanesFromSlot) throw new Error('The pre-activation proposal missed its configured window; choose a later explicit lanes slot.')
       if (after && window.firstSlot < lanesFromSlot) return false
       assert.equal(proposer.validatorKind, 'external')
-      return { window, proposer }
-    })
-    const recipient = Keypair.generate().publicKey, rent = await acrux.getMinimumBalanceForRentExemption(0)
-    const latest = await acrux.getLatestBlockhash('confirmed')
-    const transaction = new Transaction({ feePayer: holder.publicKey, ...latest }).add(SystemProgram.transfer({ fromPubkey: holder.publicKey, toPubkey: recipient, lamports: rent }))
-    transaction.sign(holder)
-    // Preserve the existing operator check's direct --rpc-port 5076 submission.
-    const signature = await connection('http://127.0.0.1:5076').sendRawTransaction(transaction.serialize(), { skipPreflight: true, maxRetries: 0 })
+      if (!pending || clock.startedSlot >= pending.issued.value.lastValidBlockHeight) {
+        const issued = await acrux.getLatestBlockhashAndContext('confirmed')
+        const transaction = new Transaction({ feePayer: holder.publicKey, ...issued.value }).add(SystemProgram.transfer({ fromPubkey: holder.publicKey, toPubkey: recipient, lamports: rent }))
+        transaction.sign(holder)
+        pending = { issued, bytes:transaction.serialize(), attempts:0 }
+      }
+      const { issued, bytes } = pending
+      const memberSlot = await outside.getSlot('confirmed')
+      const context = { after, window:window.number, firstSlot:window.firstSlot, memberAuthoringSlot:clock.startedSlot,
+        gatewaySlot:issued.context.slot, memberSlot, signedGatewayHash:issued.value.blockhash, attempt:++pending.attempts }
+      try {
+        const signature = await outside.sendRawTransaction(bytes, { preflightCommitment:'confirmed', minContextSlot:issued.context.slot, maxRetries:0 })
+        event('outside_payment_bank_context', { ...context, signature })
+        return { window, proposer, signature }
+      } catch (error) {
+        if (!String(error.message).includes('Minimum context slot has not been reached')) throw error
+        event('outside_payment_bank_context', { ...context, rejected:'minimum_context_slot' })
+        return false
+      }
+    }, 100)
+    const { signature } = drawn
     await until('The outside-member transfer finalizes', 60, async () => {
       const status = (await acrux.getSignatureStatuses([signature], { searchTransactionHistory: true })).value[0]
       if (status?.err) throw new Error(`Outside transfer failed: ${JSON.stringify(status.err)}`)
@@ -408,7 +431,7 @@ try {
     })
     const receipt = await acrux.getTransaction(signature, { commitment: 'finalized', maxSupportedTransactionVersion: 0 })
     assert.ok(receipt?.meta && !receipt.meta.err)
-    assert.ok(receipt.slot >= drawn.window.firstSlot && receipt.slot <= drawn.window.lastSlot)
+    assert.ok(receipt.slot >= drawn.window.firstSlot && receipt.slot <= drawn.window.lastSlot, `Outside payment landed at slot ${receipt.slot}, drawn window ${drawn.window.firstSlot}..${drawn.window.lastSlot}`)
     assert.equal(receipt.slot >= lanesFromSlot, after)
     const { view, agreement } = await checkedSlot(receipt.slot, 'Outside proposal')
     const block = view.blocks.find(block => block.identity === holder.publicKey.toBase58())

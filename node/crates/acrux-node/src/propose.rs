@@ -784,6 +784,7 @@ impl Observer {
         }
         entries.extend(self.replay.executor.withdrawals(block.slot).into_iter().map(|(sequence,solana_mint,recipient,amount)| crate::bridge::OutboxEntry::Withdrawal {sequence,solana_mint,recipient,amount}));
         if let Some(burn) = self.replay.executor.fee_burn(block.slot)? { entries.push(crate::bridge::OutboxEntry::FeeBurn {epoch:burn.epoch,amount:burn.amount}); }
+        entries.extend(self.replay.executor.credit_refunds_at(&checkpoint,block.slot)?.into_iter().map(|refund| crate::bridge::OutboxEntry::Refund {sequence:refund.sequence}));
         ensure!(crate::bridge::outbox_root(&entries) == root, "Cblock {}'s re-executed outbox differs from its commitment",block.slot);
         Ok(())
     }
@@ -952,12 +953,16 @@ impl Observer {
 /// fresh snapshot; the vote journal on disk keeps every vote it already cast.
 pub async fn run(url: &str, hub: &str, identity: &str, genesis_path: &str, rpc_port:Option<u16>, metrics_port:Option<u16>, peer_port:Option<u16>, peer_address:Option<String>) -> Result<()> {
     ensure!(peer_port.is_some()||peer_address.is_none(),"--peer-address requires --peer-port");
+    let rpc = match rpc_port {
+        Some(port) => Some(crate::external_proposer::bind_rpc(port).await?),
+        None => None,
+    };
     let mut wait=Duration::from_secs(1);
     // Once the first session has connected, a failed reconnect (the RPC or the link) is retried too.
     let mut connected=false;
     loop {
         let started=std::time::Instant::now();
-        let error=match session(url,hub,identity,genesis_path,rpc_port,metrics_port,peer_port,peer_address.clone(),&mut connected).await {
+        let error=match session(url,hub,identity,genesis_path,rpc.as_ref(),metrics_port,peer_port,peer_address.clone(),&mut connected).await {
             Ok(())=>return Ok(()),
             Err(error) if !connected=>return Err(error),
             Err(error)=>error,
@@ -972,7 +977,7 @@ pub async fn run(url: &str, hub: &str, identity: &str, genesis_path: &str, rpc_p
     }
 }
 
-async fn session(url: &str, hub: &str, identity: &str, genesis_path: &str, rpc_port:Option<u16>, metrics_port:Option<u16>, peer_port:Option<u16>, peer_address:Option<String>, connected:&mut bool) -> Result<()> {
+async fn session(url: &str, hub: &str, identity: &str, genesis_path: &str, rpc:Option<&crate::external_proposer::MemberRpcListener>, metrics_port:Option<u16>, peer_port:Option<u16>, peer_address:Option<String>, connected:&mut bool) -> Result<()> {
     let genesis = crate::genesis::Genesis::load(std::path::Path::new(genesis_path))?;
     let programs = genesis.programs.iter().map(|(address,path)|crate::execution::GenesisProgram {address:address.clone(),path:path.clone()}).collect::<Vec<_>>();
     let snapshot = cli::rpc(url,"getExecutionSnapshot",json!({})).await?;
@@ -1052,7 +1057,7 @@ async fn session(url: &str, hub: &str, identity: &str, genesis_path: &str, rpc_p
         }
     });
 
-    let (mut rpc_requests,rpc_task)=match rpc_port {Some(port)=>{let (receiver,task)=crate::external_proposer::bind_rpc(port).await?;(Some(receiver),Some(task))},None=>(None,None)};
+    let mut rpc_requests=rpc.map(|listener|listener.attach());
     let metrics_task=match metrics_port {Some(port)=>Some(crate::external_proposer::bind_metrics(port,member_metrics.clone()).await?),None=>None};
     let mut member_tick=tokio::time::interval(Duration::from_millis(1));
     member_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1083,7 +1088,8 @@ async fn session(url: &str, hub: &str, identity: &str, genesis_path: &str, rpc_p
                 request=async{match &mut rpc_requests{Some(receiver)=>receiver.recv().await,None=>std::future::pending().await}}=>{
                     if let Some(request)=request {
                         let slot=observer.member.as_ref().and_then(|member|member.current_slot()).unwrap_or(0).max(observer.anchor.slot*4+3);
-                        crate::external_proposer::rpc(request,observer.member.as_mut(),&mut observer.replay.executor,slot);
+                        let finalized = &observer.checkpoints.get(&observer.anchor).context("Missing finalized member checkpoint")?.executor;
+                        crate::external_proposer::rpc(request,observer.member.as_mut(),&mut observer.replay.executor,slot,finalized);
                     }
                 },
                 result=&mut heartbeat=>{heartbeat_consumed=true;return result.context("Host heartbeat task stopped")?;},
@@ -1092,13 +1098,13 @@ async fn session(url: &str, hub: &str, identity: &str, genesis_path: &str, rpc_p
             }
         }
     }.await;
+    drop(rpc_requests);
     connection.close(0u32.into(),b"observer stopped");
     if !heartbeat_consumed {heartbeat.abort();let _=heartbeat.await;}
     if !maintenance_consumed {maintenance.abort();let _=maintenance.await;}
     link.close().await;
     reader.abort();
     let _ = reader.await;
-    if let Some(task)=rpc_task {task.abort();let _=task.await;}
     if let Some(task)=metrics_task {task.abort();let _=task.await;}
     outcome
 }

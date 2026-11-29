@@ -233,6 +233,7 @@ model BridgeRelayerState {
   lastRelayedAt          DateTime? @map("last_relayed_at") @db.Timestamptz(3)
   nextWithdrawalSequence BigInt   @default(0) @map("next_withdrawal_sequence")
   savedWithdrawalSequence BigInt  @default(0) @map("saved_withdrawal_sequence")
+  savedRefundSequence     BigInt  @default(0) @map("saved_refund_sequence")
   nextFeeBurnEpoch        BigInt?  @map("next_fee_burn_epoch")
   updatedAt              DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
 
@@ -266,6 +267,27 @@ model BridgeSavedCblockProof {
 
   @@id([program, cblock])
   @@map("bridge_saved_cblock_proofs")
+}
+
+/// A finalized skipped deposit and its durable proof; signature is written only after refund finality.
+model BridgeRefund {
+  program               String   @db.VarChar(44)
+  sequence              BigInt
+  cblock                BigInt
+  epoch                 BigInt
+  proof                 Json
+  skipReason            String   @map("skip_reason")
+  reason                String?
+  attempts              Int      @default(0)
+  nextAttemptAt         DateTime @map("next_attempt_at") @db.Timestamptz(3)
+  signature             String?  @db.VarChar(88)
+  signatureSearchBefore String?  @map("signature_search_before") @db.VarChar(88)
+  createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@id([program, sequence])
+  @@index([program, signature, nextAttemptAt])
+  @@map("bridge_refunds")
 }
 
 /// The first observed Solana supply quote for a closed Acrux epoch; never overwritten.

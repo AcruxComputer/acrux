@@ -2,7 +2,11 @@ node_modules/
 .anchor/
 .ledger/
 test-ledger/
-target/
-# Keys never enter the repo: keys/dev/ is rewritten by scripts/dev-keys.mjs, and the hub_registry
-# program keypair is the program id on every cluster.
-keys/
+target/*
+!target/deploy/
+target/deploy/*
+!target/deploy/*.so
+!target/idl/
+!target/types/
+# The hub_registry program keypair is the program id on every cluster. Local only.
+keys/hub_registry-keypair.json

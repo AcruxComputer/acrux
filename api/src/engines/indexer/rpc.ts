@@ -71,8 +71,8 @@ export async function signaturePage(rpc: Rpc, address: string, page: { before?: 
 }
 
 /** The raw transaction for normalizeTransaction, or null while the node can't serve it yet. */
-export function readTransaction(rpc: Rpc, signature: string): Promise<unknown | null> {
-  return rpc.call('getTransaction', [signature, { commitment: 'confirmed', encoding: 'json', maxSupportedTransactionVersion: 1 }])
+export function readTransaction(rpc: Rpc, signature: string, commitment: 'confirmed' | 'finalized' = 'confirmed'): Promise<unknown | null> {
+  return rpc.call('getTransaction', [signature, { commitment, encoding: 'json', maxSupportedTransactionVersion: 1 }])
 }
 
 /** A block's transaction signatures in execution order. */

@@ -15,7 +15,7 @@ futures-util = "0.3"
 hex = "0.4"
 litesvm = "=0.6.1"
 openssl = { version = "0.10", features = ["vendored"] }
-reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
 quinn = "0.11"
 rand = "0.8"
 rand_chacha = "0.3"

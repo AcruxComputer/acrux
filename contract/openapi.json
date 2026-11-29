@@ -3,7 +3,7 @@
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "info": {
     "title": "Acrux API",
-    "version": "0.1.37",
+    "version": "0.1.38",
     "description": "Round 1 fixture contract. Amounts are decimal integer strings. Times are relative microseconds with UTC slot wallTime."
   },
   "servers": [
@@ -6174,6 +6174,12 @@
                     "maxLength": 20,
                     "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4][0-9]{0}|18446744073709551615)$",
                     "minLength": 1
+                  },
+                  "refundedBaseUnits": {
+                    "default": "0",
+                    "type": "string",
+                    "maxLength": 78,
+                    "pattern": "^(0|[1-9][0-9]*)$"
                   }
                 },
                 "required": [
@@ -6184,7 +6190,8 @@
                   "creditedLamports",
                   "withdrawnLamports",
                   "circulatingLamports",
-                  "feeBurnedLamports"
+                  "feeBurnedLamports",
+                  "refundedBaseUnits"
                 ],
                 "additionalProperties": false
               },
@@ -6378,6 +6385,12 @@
             "maxLength": 20,
             "pattern": "^(?:0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|1844674407370955[0-0][0-9]{3}|18446744073709551[0-5][0-9]{2}|184467440737095516[0-0][0-9]{1}|1844674407370955161[0-4][0-9]{0}|18446744073709551615)$",
             "minLength": 1
+          },
+          "refundedBaseUnits": {
+            "default": "0",
+            "type": "string",
+            "maxLength": 78,
+            "pattern": "^(0|[1-9][0-9]*)$"
           }
         },
         "required": [
@@ -6388,7 +6401,8 @@
           "creditedLamports",
           "withdrawnLamports",
           "circulatingLamports",
-          "feeBurnedLamports"
+          "feeBurnedLamports",
+          "refundedBaseUnits"
         ],
         "additionalProperties": false
       },
@@ -6489,7 +6503,9 @@
                   "credited",
                   "burned",
                   "certified",
-                  "released"
+                  "released",
+                  "skipped",
+                  "refunded"
                 ]
               },
               {
@@ -6576,6 +6592,30 @@
               "string",
               "null"
             ]
+          },
+          "skipReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refundError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refundSignature": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 64,
+                "maxLength": 88
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -6604,7 +6644,9 @@
               "credited",
               "burned",
               "certified",
-              "released"
+              "released",
+              "skipped",
+              "refunded"
             ]
           },
           {
@@ -6648,7 +6690,9 @@
                         "credited",
                         "burned",
                         "certified",
-                        "released"
+                        "released",
+                        "skipped",
+                        "refunded"
                       ]
                     },
                     {
@@ -6734,6 +6778,30 @@
                   "type": [
                     "string",
                     "null"
+                  ]
+                },
+                "skipReason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "refundError": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "refundSignature": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 64,
+                      "maxLength": 88
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 }
               },

@@ -10,7 +10,7 @@ export type Lease = {
   release(): Promise<void>
 }
 
-export type KeeperHealth = { status: 'starting' | 'waiting' | 'standby' | 'ready' | 'stopping'; lastTickAt: string | null }
+export type KeeperHealth = { status: 'starting' | 'waiting' | 'standby' | 'ready' | 'degraded' | 'stopping'; lastTickAt: string | null }
 
 export type KeeperRuntimeOptions = {
   lease: Lease
@@ -19,6 +19,7 @@ export type KeeperRuntimeOptions = {
   /** 'waiting' until what the keeper needs exists on chain */
   gate?: () => Promise<'waiting' | 'ready'>
   tick: () => Promise<void>
+  successful?: () => boolean
   /** called when leadership is lost mid-run, to stop side work (a grinder, a stream) */
   onDemoted?: () => Promise<void>
   log?: (event: Record<string, unknown>) => void
@@ -61,8 +62,11 @@ export function createKeeperRuntime(options: KeeperRuntimeOptions) {
         health.status = 'waiting'
         return
       }
-      health.status = 'ready'
       await tick()
+      if (!stopped) health.status = !leading ? 'standby' : options.successful?.() === false ? 'degraded' : 'ready'
+    } catch (error) {
+      if (!stopped) health.status = 'degraded'
+      throw error
     } finally {
       health.lastTickAt = new Date().toISOString()
       inTick = false

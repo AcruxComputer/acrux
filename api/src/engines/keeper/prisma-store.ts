@@ -36,11 +36,11 @@ export function prismaKeeperStore(db: KeeperPrisma): KeeperTxStore {
         throw e
       }
     },
-    async update(key, patch) {
+    async update(key, patch, signedSignature) {
       const data: Partial<Row> = { ...patch } as Partial<Row>
       if (patch.lastValidBlockHeight !== undefined) data.lastValidBlockHeight = BigInt(patch.lastValidBlockHeight)
       if (patch.contextSlot !== undefined) data.contextSlot = BigInt(patch.contextSlot)
-      await db.keeperTransaction.updateMany({ where: { key }, data })
+      await db.keeperTransaction.updateMany({ where: { key, ...(signedSignature ? { signature: signedSignature, state: 'signed' } : {}) }, data })
     },
     async pending() {
       return (await db.keeperTransaction.findMany({ where: { state: 'signed' }, orderBy: { createdAt: 'asc' } })).map(fromRow)

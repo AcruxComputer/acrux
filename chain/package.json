@@ -9,6 +9,12 @@
   "dependencies": {
     "@coral-xyz/anchor": "0.31.1",
     "@solana/spl-token": "^0.4.15",
-    "@solana/web3.js": "^1.98.4"
+    "@solana/web3.js": "^1.98.4",
+    "bigint-buffer": "file:../dist-pack/acrux-bigint-buffer-js-1.1.5.tgz",
+    "bn.js": "5.2.5"
+  },
+  "overrides": {
+    "jayson": "5.0.0",
+    "toml": "5.0.1"
   }
 }

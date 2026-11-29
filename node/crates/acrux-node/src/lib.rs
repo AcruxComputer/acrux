@@ -9,6 +9,7 @@ pub mod proposer;
 pub mod external_proposer;
 mod member_link;
 pub mod gateway;
+pub mod history;
 pub mod genesis;
 pub mod lab;
 pub mod limits;
@@ -28,7 +29,7 @@ pub fn validate_bridge_identity(seed: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Raises the calling thread above the machine's normal work: slot timing is in milliseconds.
+/// Raises the calling thread above the desktop's normal work: slot timing is in milliseconds.
 pub fn raise_thread_priority() {
     #[cfg(windows)]
     {
@@ -47,9 +48,8 @@ pub mod projection;
 pub mod protocol;
 mod epoch_voting;
 pub mod replay;
-pub mod state;
-pub mod history;
 pub mod solana;
+pub mod state;
 pub mod storage;
 pub mod types;
 pub mod view;

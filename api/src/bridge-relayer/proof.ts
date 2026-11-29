@@ -12,6 +12,7 @@ const wireProof = z.object({
   epochSlots: integer.positive().refine(value => value % 4 === 0),
   feeBurnFromSlot: integer.nullable().optional(),
   admissionFromSlot: integer.nullable().optional(),
+  creditRefundFromSlot: integer.nullable().optional(),
   nativeMint: z.string().nullable().optional(),
   hash: z.string().regex(/^[0-9a-f]{64}$/), outboxRoot: z.string().regex(/^[0-9a-f]{64}$/),
   preimage: base64, outbox: z.array(base64),
@@ -20,7 +21,8 @@ const wireProof = z.object({
 })
 export type Entry = { kind: 'set'; epoch: number; validators: { key: PublicKey; stake: BN }[] } |
   { kind: 'withdrawal'; sequence: number; mint: PublicKey; recipient: PublicKey; amount: BN } |
-  { kind: 'feeBurn'; epoch: number; amount: BN }
+  { kind: 'feeBurn'; epoch: number; amount: BN } |
+  { kind: 'refund'; sequence: number }
 export type Proof = Omit<z.infer<typeof wireProof>, 'preimage' | 'outbox' | 'validators'> & { preimage: Buffer; outbox: Buffer[]; validators: PublicKey[]; entries: Entry[] }
 const sha256 = (...parts: Buffer[]) => createHash('sha256').update(Buffer.concat(parts)).digest()
 export const u64 = (value: number) => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); return bytes }
@@ -31,6 +33,8 @@ export const exact = (value: BN | bigint | number, label: string): number => {
 }
 
 function decodeEntry(bytes: Buffer): Entry {
+  if (bytes.length === 12 && bytes.readUInt32LE(0) === 3) return { kind: 'refund', sequence: exact(bytes.readBigUInt64LE(4), 'refund sequence') }
+
   if (bytes.length === 20 && bytes.readUInt32LE(0) === 2) return {
     kind: 'feeBurn', epoch: exact(bytes.readBigUInt64LE(4), 'fee burn epoch'), amount: new BN(bytes.readBigUInt64LE(12).toString()),
   }
@@ -66,6 +70,9 @@ export function readProof(raw: unknown, epochSlots: number, chainId: Buffer): Pr
   if (wire.feeBurnFromSlot != null && (wire.feeBurnFromSlot % epochSlots !== 0 || !wire.nativeMint)) throw new Error('Gateway fee burn rule is invalid.')
   if (wire.nativeMint != null) new PublicKey(wire.nativeMint)
   if (burns.length && wire.feeBurnFromSlot != null && wire.consensusSlot * 4 < wire.feeBurnFromSlot) throw new Error('Gateway fee burn precedes its activation.')
+  const refunds = entries.filter(entry => entry.kind === 'refund')
+  if (wire.creditRefundFromSlot != null && (wire.creditRefundFromSlot % epochSlots !== 0 || refunds.length && firstSlot < wire.creditRefundFromSlot)) throw new Error('Gateway refund precedes its activation or has an invalid rule.')
+  if (new Set(refunds.map(entry => entry.sequence)).size !== refunds.length) throw new Error('Gateway outbox repeats a refund sequence.')
   if (wire.votes.some(vote => vote.validator >= validators.length || Buffer.from(vote.signature, 'base64').length !== 64)) throw new Error('Gateway vote is invalid.')
   return { ...wire, preimage, outbox, validators, entries }
 }

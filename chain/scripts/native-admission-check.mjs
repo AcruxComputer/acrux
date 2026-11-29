@@ -334,18 +334,35 @@ try {
   }
   await waitSlot(targetEpoch * epochSlots + 4)
   await until('Outside identity enters voting mode and signs', 30, async () => memberEpochs.has(targetEpoch) && signedEpochs.has(targetEpoch))
+  let nextVoteCblock = targetEpoch * epochSlots / 4
   const voted = await until('A finalized proof includes the outside Finalize vote', 30, async () => {
-    const proof = await rpc('getCblockProof', { latest: true })
-    if (Math.floor(proof.consensusSlot * 4 / epochSlots) !== targetEpoch) return false
-    const index = proof.validators.indexOf(holder.publicKey.toBase58())
-    const vote = proof.votes.find(vote => vote.validator === index && vote.kind === 'finalize')
-    return vote ? { proof, index, vote } : false
+    const latest = await rpc('getCblockProof', { latest: true })
+    const end = Math.min(latest.consensusSlot, (targetEpoch + 1) * epochSlots / 4 - 1)
+    while (nextVoteCblock <= end) {
+      const candidate = nextVoteCblock++
+      const proof = candidate === latest.consensusSlot ? latest : await rpc('getCblockProof', { consensusSlot: candidate }).catch(error => {
+        if (error.rpcCode === 'NOT_FOUND') return null
+        throw error
+      })
+      if (!proof) continue
+      const index = proof.validators.indexOf(holder.publicKey.toBase58())
+      const vote = proof.votes.find(vote => vote.validator === index && vote.kind === 'finalize')
+      if (vote) return { proof, index, vote }
+    }
+    return false
   })
   // Make the external signature the first Finalize entry so Solana actually counts its bit,
   // even when enough genesis votes alone could otherwise certify the same cblock.
   const report = await relay(onSolana, { ...voted.proof, votes: [voted.vote, ...voted.proof.votes.filter(vote => vote !== voted.vote)] })
   const certified = await onSolana.account.cblock.fetch(addresses.cblock(Buffer.from(voted.proof.hash, 'hex')), 'confirmed')
   assert.ok(certified.certified && (certified.finalize >>> voted.index & 1), 'Solana must count the outside validator signature against the admitted set.')
+  // Set handoff uses the finalized midpoint snapshot. If vote relaying consumed the
+  // first half of this small local epoch, submit the leave near the next epoch's start.
+  const head = await acrux.getSlot('processed')
+  const currentEpoch = Math.floor(head / epochSlots)
+  const leaveWindow = head % epochSlots < epochSlots / 4 ? currentEpoch : currentEpoch + 1
+  for (let epoch = targetEpoch; epoch < leaveWindow; epoch++) await relayNext(epoch)
+  await waitSlot(leaveWindow * epochSlots + 4)
   const leaving = await send(acrux, [await registry.methods.leaveHub().accountsStrict({
     identity: holder.publicKey, registry: registryAddress, hub, membership, eventAuthority: registryEvents, program: registry.programId,
   }).instruction()], holder)

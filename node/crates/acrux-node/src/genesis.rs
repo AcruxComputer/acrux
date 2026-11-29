@@ -143,6 +143,9 @@ pub struct BridgeConfig {
     /// signed by 60% of an epoch's stake is in force from the next boundary.
     #[serde(default)]
     pub rules_from_slot: Option<u64>,
+    /// Return every skipped Solana deposit from this bridge-epoch boundary.
+    #[serde(default)]
+    pub credit_refund_from_slot: Option<u64>,
 }
 impl BridgeConfig {
     pub fn chain_tag(&self) -> [u8; 32] { crate::crypto::hash(self.chain_id.as_bytes()) }
@@ -201,6 +204,12 @@ impl BridgeConfig {
         let Some(slot) = self.rules_from_slot else { return Ok(None) };
         let admission = self.admission_activation()?.context("rulesFromSlot requires admissionFromSlot")?;
         ensure!(slot % self.epoch_slots == 0 && slot > admission, "rulesFromSlot must be a bridge epoch boundary after admissionFromSlot");
+        Ok(Some(slot))
+    }
+    pub fn credit_refund_activation(&self) -> Result<Option<u64>> {
+        let Some(slot) = self.credit_refund_from_slot else { return Ok(None) };
+        ensure!(self.epoch_slots > 0 && slot % self.epoch_slots == 0 && slot >= self.from_slot,
+            "creditRefundFromSlot must be a bridge epoch boundary at or after fromSlot");
         Ok(Some(slot))
     }
     pub fn fee_burn_activation(&self) -> Result<Option<crate::execution::FeeBurnConfig>> {
@@ -262,6 +271,7 @@ fn bridge(chain: &Path) -> Result<Option<BridgeConfig>> {
     config.lanes_activation()?;
     config.genesis_step_activation()?;
     config.rules_activation()?;
+    config.credit_refund_activation()?;
     ensure!(config.native_mint_from_slot.is_none_or(|slot| slot >= config.from_slot), "nativeMintFromSlot must be at or after fromSlot");
     Ok(Some(config))
 }

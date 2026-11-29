@@ -13,7 +13,43 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-type Deposits = Arc<Mutex<BTreeMap<u64, BridgeCredit>>>;
+pub type Deposits = Arc<Mutex<DepositCache>>;
+
+pub struct DepositCache {
+    pub records: BTreeMap<u64, BridgeCredit>,
+    next_read: u64,
+    finalized: Vec<u64>,
+    requested: BTreeSet<u64>,
+    historical: HashMap<u64, BridgeCredit>,
+    historical_order: std::collections::VecDeque<u64>,
+}
+
+impl DepositCache {
+    pub fn new(next_credit: u64, validators: usize) -> Self {
+        Self { records: BTreeMap::new(), next_read: next_credit, finalized: vec![next_credit; validators], requested: Default::default(), historical: Default::default(), historical_order: Default::default() }
+    }
+
+    // An old, immutable record can still be named by a replayed proposal. A cache miss
+    // pauses execution until the reader checks that sequence against both finalized RPCs.
+    pub fn matches(&mut self, credit: &BridgeCredit) -> Option<bool> {
+        let sequence = credit.sequence;
+        if let Some(held) = self.records.get(&sequence).or_else(|| self.historical.get(&sequence)) {
+            return Some(held == credit);
+        }
+        if sequence >= self.next_read { return Some(false) }
+        if self.requested.len() < 256 { self.requested.insert(sequence); }
+        None
+    }
+
+    pub fn observe_finalized(&mut self, id: usize, next_credit: u64) {
+        if next_credit <= self.finalized[id] { return }
+        self.finalized[id] = next_credit;
+        let floor = self.finalized.iter().copied().min().unwrap_or(0);
+        while self.records.first_key_value().is_some_and(|(sequence, _)| *sequence < floor) {
+            self.records.pop_first();
+        }
+    }
+}
 pub type ProofPrunes = Arc<Mutex<BTreeSet<u64>>>;
 
 const PROOFS: TableDefinition<u64, &[u8]> = TableDefinition::new("proofs");
@@ -21,6 +57,13 @@ const PROOFS: TableDefinition<u64, &[u8]> = TableDefinition::new("proofs");
 /// Shared readers decode one archived proof per request. The archive's page cache is bounded;
 /// parsed proof payloads live only in the gateway's 4096-cblock rolling window.
 pub struct ProofArchiveStore(Database);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchivedRefund {
+    pub sequence: u64,
+    pub cblock: u64,
+    pub reason: String,
+}
 
 impl ProofArchiveStore {
     pub fn get(&self, slot: u64) -> Result<Option<Value>> {
@@ -42,6 +85,9 @@ pub struct ProofArchive {
     pub withdrawals: BTreeMap<u64, Vec<u64>>,
     /// Activated epoch-end proofs, including zero burns, never expire or get age-shed.
     fee_burn_cblocks: BTreeSet<u64>,
+    /// Refund proofs remain discoverable independently of the rolling window and withdrawal cursor.
+    refund_cblocks: BTreeSet<u64>,
+    pub refunds: BTreeMap<u64, ArchivedRefund>,
     capacity: usize,
     grace_slots: u64,
     warned_above_level: bool,
@@ -66,7 +112,7 @@ impl ProofArchive {
         builder.set_cache_size(64 * 1024 * 1024);
         std::fs::create_dir_all(path.parent().context("bridge proof archive path")?)?;
         let db = builder.create(path)?;
-        let mut archive = Self { store: Arc::new(ProofArchiveStore(db)), epochs: BTreeMap::new(), withdrawals: BTreeMap::new(), fee_burn_cblocks: BTreeSet::new(), capacity, grace_slots, warned_above_level: false, shed_since_log: 0 };
+        let mut archive = Self { store: Arc::new(ProofArchiveStore(db)), epochs: BTreeMap::new(), withdrawals: BTreeMap::new(), fee_burn_cblocks: BTreeSet::new(), refund_cblocks: BTreeSet::new(), refunds:BTreeMap::new(), capacity, grace_slots, warned_above_level: false, shed_since_log: 0 };
         {
             let w = archive.store.0.begin_write()?;
             {
@@ -80,6 +126,11 @@ impl ProofArchive {
                         if handoff_proof(&proof)? {archive.epochs.entry(slot.value()*4/epoch_slots).or_insert(slot.value());}
                         archive.withdrawals.insert(slot.value(), withdrawal_sequences(&proof)?);
                         if fee_burn_epoch_end(&proof)? { archive.fee_burn_cblocks.insert(slot.value()); }
+                        let refunds = refund_records(&proof)?;
+                        if !refunds.is_empty() { archive.refund_cblocks.insert(slot.value()); }
+                        for refund in refunds {
+                            anyhow::ensure!(archive.refunds.insert(refund.sequence, refund.clone()).is_none(), "Deposit refunded in more than one archived cblock");
+                        }
                     } else {
                         // A crash can leave a prepared proof ahead of the state checkpoint.
                         // It was never published and must not survive that checkpoint's rollback.
@@ -108,11 +159,15 @@ impl ProofArchive {
     /// durable before their checkpoint, irrespective of the shedding level.
     pub fn keep(&mut self, slot: u64, epoch: u64, withdrawal: bool, proof: &Value) -> Result<bool> {
         let fee_burn_end = fee_burn_epoch_end(proof)?;
+        let refunds = refund_records(proof)?;
         let representative=handoff_proof(proof)? && !self.epochs.contains_key(&epoch);
-        if !withdrawal && !fee_burn_end && !representative {
+        if !withdrawal && !fee_burn_end && refunds.is_empty() && !representative {
             return Ok(false);
         }
         let sequences = withdrawal_sequences(proof)?;
+        for refund in &refunds {
+            anyhow::ensure!(self.refunds.get(&refund.sequence).is_none_or(|held| held == refund), "Deposit refunded in more than one cblock");
+        }
         let w = self.store.0.begin_write()?;
         {
             let mut table = w.open_table(PROOFS)?;
@@ -121,6 +176,10 @@ impl ProofArchive {
         w.commit()?;
         self.withdrawals.insert(slot, sequences);
         if fee_burn_end { self.fee_burn_cblocks.insert(slot); }
+        if !refunds.is_empty() { self.refund_cblocks.insert(slot); }
+        for refund in refunds {
+            self.refunds.insert(refund.sequence,refund);
+        }
         if representative {self.epochs.insert(epoch,slot);}
         self.check_capacity();
         Ok(true)
@@ -136,7 +195,7 @@ impl ProofArchive {
         let representatives = self.epochs.values().copied().collect::<BTreeSet<_>>();
         let remove = self.withdrawals.iter()
             .take_while(|(slot, _)| finalized_through.saturating_sub(**slot).saturating_mul(4) > self.grace_slots)
-            .filter(|(slot, sequences)| !sequences.is_empty() && sequences.iter().all(|sequence| *sequence < saved_cursor) && !representatives.contains(*slot) && !self.fee_burn_cblocks.contains(*slot))
+            .filter(|(slot, sequences)| !sequences.is_empty() && sequences.iter().all(|sequence| *sequence < saved_cursor) && !representatives.contains(*slot) && !self.fee_burn_cblocks.contains(*slot) && !self.refund_cblocks.contains(*slot))
             .take(excess.min(100)).map(|(slot, _)| *slot).collect::<Vec<_>>();
         self.remove(&remove)?;
         self.shed_since_log += remove.len();
@@ -152,7 +211,7 @@ impl ProofArchive {
     /// epoch's representative remains even after payment, because it can still hand that epoch on.
     pub fn prune_paid(&mut self, paid: &BTreeSet<u64>) -> Result<Vec<u64>> {
         let representatives = self.epochs.values().copied().collect::<BTreeSet<_>>();
-        let remove = paid.iter().copied().filter(|slot| self.withdrawals.contains_key(slot) && !representatives.contains(slot) && !self.fee_burn_cblocks.contains(slot)).collect::<Vec<_>>();
+        let remove = paid.iter().copied().filter(|slot| self.withdrawals.contains_key(slot) && !representatives.contains(slot) && !self.fee_burn_cblocks.contains(slot) && !self.refund_cblocks.contains(slot)).collect::<Vec<_>>();
         if remove.is_empty() { return Ok(remove) }
         self.remove(&remove)?;
         tracing::info!(event = "bridge_proofs_pruned", count = remove.len(), held = self.withdrawals.len(), "paid bridge proofs pruned");
@@ -167,10 +226,28 @@ impl ProofArchive {
         for slot in remove {
             self.withdrawals.remove(slot);
             self.fee_burn_cblocks.remove(slot);
+            self.refund_cblocks.remove(slot);
+            self.refunds.retain(|_,refund| refund.cblock != *slot);
         }
         self.check_capacity();
         Ok(())
     }
+}
+
+fn refund_records(proof: &Value) -> Result<Vec<ArchivedRefund>> {
+    let cblock = proof["consensusSlot"].as_u64().context("refund proof cblock")?;
+    let mut sequences = vec![];
+    for entry in proof["outbox"].as_array().context("refund proof outbox")? {
+        let entry: OutboxEntry = bincode::deserialize(&B64.decode(entry.as_str().context("outbox entry")?)?)?;
+        if let OutboxEntry::Refund { sequence } = entry { sequences.push(sequence); }
+    }
+    if sequences.is_empty() { return Ok(vec![]) }
+    let metadata = proof["refunds"].as_array().context("Refund proof is missing its skipped reasons")?;
+    anyhow::ensure!(metadata.len() == sequences.len(), "Refund metadata differs from its outbox");
+    sequences.into_iter().zip(metadata).map(|(sequence,record)| {
+        anyhow::ensure!(record["sequence"].as_str() == Some(sequence.to_string().as_str()), "Refund metadata names another deposit");
+        Ok(ArchivedRefund { sequence,cblock,reason:record["reason"].as_str().context("Refund skip reason")?.to_string() })
+    }).collect()
 }
 
 fn fee_burn_epoch_end(proof: &Value) -> Result<bool> {
@@ -309,9 +386,10 @@ async fn read_new(urls: &[String; 2], program: &Pubkey, deposits: &Deposits, dec
     let Some(state) = agreed_account(urls, &bridge, Some(program)).await? else { return Ok(()) };
     anyhow::ensure!(state.starts_with(&discriminator("Bridge")), "bad Bridge discriminator");
     let made = u64_at(&state, 8)?;
-    let have = deposits.lock().unwrap().len() as u64;
-    for start in (have..made).step_by(100) {
-        let sequences = (start..made.min(start + 100)).collect::<Vec<_>>();
+    let have = deposits.lock().unwrap().next_read;
+    let historical = deposits.lock().unwrap().requested.iter().copied().take(100).collect::<Vec<_>>();
+    let new_pages = (have..made).step_by(100).map(|start| (start..made.min(start.saturating_add(100))).collect::<Vec<_>>());
+    for sequences in std::iter::once(historical).filter(|p| !p.is_empty()).chain(new_pages) {
         let addresses = sequences.iter().map(|sequence| Pubkey::find_program_address(&[b"deposit", &sequence.to_le_bytes()], program).0.to_string()).collect::<Vec<_>>();
         let params = json!([addresses,{"encoding":"base64","commitment":"finalized"}]);
         let (left,right) = tokio::try_join!(crate::cli::rpc(&urls[0], "getMultipleAccounts", params.clone()),crate::cli::rpc(&urls[1], "getMultipleAccounts", params))?;
@@ -327,7 +405,18 @@ async fn read_new(urls: &[String; 2], program: &Pubkey, deposits: &Deposits, dec
                 decimals.insert(mint, mint_data[44]);
             }
             let credit = BridgeCredit { sequence, solana_mint: mint.to_string(), decimals: decimals[&mint], recipient: key_at(&record, 48)?.to_string(), amount: u64_at(&record, 112)? };
-            deposits.lock().unwrap().insert(sequence, credit);
+            let mut cache = deposits.lock().unwrap();
+            if sequence < cache.next_read {
+                cache.requested.remove(&sequence);
+                cache.historical.insert(sequence, credit);
+                cache.historical_order.push_back(sequence);
+                if cache.historical_order.len() > 4096 {
+                    if let Some(old) = cache.historical_order.pop_front() { cache.historical.remove(&old); }
+                }
+            } else {
+                cache.records.insert(sequence, credit);
+                cache.next_read = sequence + 1;
+            }
         }
     }
     Ok(())
@@ -340,6 +429,7 @@ pub enum OutboxEntry {
     ValidatorSet { epoch: u64, validators: Vec<([u8; 32], u64)> },
     Withdrawal { sequence: u64, solana_mint: [u8; 32], recipient: [u8; 32], amount: u64 },
     FeeBurn { epoch: u64, amount: u64 },
+    Refund { sequence: u64 },
 }
 
 /// The outbox's Merkle root: leaves are the SHA-256 of each entry's bincode, each level pairs
@@ -374,6 +464,25 @@ pub fn outbox_proof(entries: &[OutboxEntry], mut index: usize) -> Vec<(bool, [u8
 mod tests {
     use super::*;
     use axum::{extract::State, routing::post, Json, Router};
+
+    async fn mock_listener(offset: u16) -> tokio::net::TcpListener {
+        let port = std::env::var("ACRUX_TEST_BASE_PORT").ok().map_or(0, |base| base.parse::<u16>().unwrap().checked_add(offset).unwrap());
+        tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await.unwrap()
+    }
+
+    #[test]
+    fn deposit_cache_waits_for_every_finalized_cursor() {
+        let mut cache = DepositCache::new(500, 2);
+        for sequence in 500..504 {
+            cache.records.insert(sequence, BridgeCredit { sequence, solana_mint: String::new(), recipient: String::new(), amount: 1, decimals: 0 });
+        }
+        cache.next_read = 504;
+        cache.observe_finalized(0, 504);
+        assert_eq!(cache.records.len(), 4);
+        cache.observe_finalized(1, 503);
+        assert_eq!(cache.records.keys().copied().collect::<Vec<_>>(), vec![503]);
+        assert_eq!(cache.next_read, 504);
+    }
 
     #[test]
     fn fee_burn_epoch_end_proofs_keep_live_encodings_and_survive_restart() {
@@ -417,6 +526,42 @@ mod tests {
             assert!(archive.store.get(11).unwrap().is_some(),"a zero epoch still has durable end proof for the cursor");
         }
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn refund_outbox_tag_and_archived_skips_remain_discoverable_after_restart() {
+        let entry=OutboxEntry::Refund {sequence:42};
+        let expected=[3u32.to_le_bytes().as_slice(),42u64.to_le_bytes().as_slice()].concat();
+        assert_eq!(bincode::serialize(&entry).unwrap(),expected,"Refund is appended at tag3 and carries only its deposit sequence");
+        let dir=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target").join(format!("refund-proof-{}",rand::random::<u64>()));
+        let path=dir.join("proofs.redb");
+        let mut proof=stored_proof(8,432000,Some(99));
+        for (sequence,reason) in [(1,"recipientOwner"),(2,"invalidRecipient"),(4,"balanceOverflow")] {
+            proof["outbox"].as_array_mut().unwrap().push(json!(B64.encode(bincode::serialize(&OutboxEntry::Refund {sequence}).unwrap())));
+            if proof["refunds"].is_null() {proof["refunds"]=json!([]);}
+            proof["refunds"].as_array_mut().unwrap().push(json!({"sequence":sequence.to_string(),"reason":reason}));
+        }
+        proof["creditRefundFromSlot"]=json!(16);proof["nextRefundSequence"]=json!("5");
+        {
+            let mut archive=ProofArchive::load(Some(&path),432000,None,1,1).unwrap();
+            assert!(archive.keep(7,0,false,&stored_proof(7,432000,None)).unwrap());
+            assert!(archive.keep(8,0,true,&proof).unwrap());
+            assert_eq!(archive.refunds.keys().copied().collect::<Vec<_>>(),vec![1,2,4]);
+            assert!(archive.prune_paid(&BTreeSet::from([8])).unwrap().is_empty(),"a paid withdrawal cannot delete the same cblock's pending refunds");
+            assert!(archive.shed_stale(4_000_000,Some(u64::MAX)).unwrap().is_empty(),"withdrawal acknowledgements do not authorize refund proof shedding");
+        }
+        {
+            let archive=ProofArchive::load(Some(&path),432000,Some(8),1,1).unwrap();
+            assert_eq!(archive.store.get(8).unwrap(),Some(proof));
+            assert_eq!(archive.refunds.get(&2),Some(&ArchivedRefund {sequence:2,cblock:8,reason:"invalidRecipient".into()}));
+            assert!(archive.refund_cblocks.contains(&8));
+        }
+        {
+            let archive=ProofArchive::load(Some(&path),432000,Some(7),1,1).unwrap();
+            assert!(archive.refunds.is_empty(),"a prepared proof ahead of the durable checkpoint cannot leak into refund discovery");
+            assert!(archive.store.get(8).unwrap().is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn stored_proof(slot: u64, epoch_slots: u64, sequence: Option<u64>) -> Value {
@@ -536,13 +681,13 @@ mod tests {
             assert_eq!(request["params"][1]["commitment"],"finalized");
             Json(json!({"jsonrpc":"2.0","id":1,"result":{"value":accounts.lock().unwrap().clone()}}))
         }
-        let left_socket = tokio::net::TcpListener::bind("127.0.0.1:5043").await.unwrap();
-        let right_socket = tokio::net::TcpListener::bind("127.0.0.1:5044").await.unwrap();
+        let left_socket = mock_listener(2).await;
+        let right_socket = mock_listener(3).await;
+        let urls = [&left_socket, &right_socket].map(|socket| format!("http://{}", socket.local_addr().unwrap()));
         let left_app = Router::new().route("/",post(answer)).with_state(left_state.clone());
         let right_app = Router::new().route("/",post(answer)).with_state(right_state.clone());
         let left = tokio::spawn(async move { axum::serve(left_socket,left_app).await.unwrap() });
         let right = tokio::spawn(async move { axum::serve(right_socket,right_app).await.unwrap() });
-        let urls = ["http://127.0.0.1:5043".into(),"http://127.0.0.1:5044".into()];
         assert!(paid_proofs(&urls,&program,&candidates).await.is_err(), "one provider's paid bit cannot prune a proof");
         *right_state.lock().unwrap() = partial.clone();
         assert!(paid_proofs(&urls,&program,&candidates).await.unwrap().is_empty(), "every withdrawal in a proof must be paid");
@@ -590,16 +735,17 @@ mod tests {
                 else { record };
             Json(json!({"jsonrpc":"2.0","id":1,"result":{"value":value}}))
         }
-        let a = tokio::net::TcpListener::bind("127.0.0.1:5041").await.unwrap();
-        let b = tokio::net::TcpListener::bind("127.0.0.1:5042").await.unwrap();
+        let a = mock_listener(0).await;
+        let b = mock_listener(1).await;
+        let urls = [&a, &b].map(|socket| format!("http://{}", socket.local_addr().unwrap()));
         let app_a = Router::new().route("/", post(answer)).with_state((bridge.clone(),bridge_account.clone(),mint.to_string(),mint_account.clone(),first));
         let app_b = Router::new().route("/", post(answer)).with_state((bridge,bridge_account,mint.to_string(),mint_account,second));
         let left = tokio::spawn(async move { axum::serve(a, app_a).await.unwrap() });
         let right = tokio::spawn(async move { axum::serve(b, app_b).await.unwrap() });
-        let deposits = Arc::new(Mutex::new(BTreeMap::new()));
-        let result = read_new(&["http://127.0.0.1:5041".into(),"http://127.0.0.1:5042".into()], &program, &deposits, &mut HashMap::new()).await;
+        let deposits = Arc::new(Mutex::new(DepositCache::new(0, 1)));
+        let result = read_new(&urls, &program, &deposits, &mut HashMap::new()).await;
         left.abort(); right.abort(); let _ = left.await; let _ = right.await;
         assert!(result.is_err());
-        assert!(deposits.lock().unwrap().is_empty(), "a disputed finalized record must never become a credit");
+        assert!(deposits.lock().unwrap().records.is_empty(), "a disputed finalized record must never become a credit");
     }
 }

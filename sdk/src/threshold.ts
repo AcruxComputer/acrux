@@ -95,9 +95,14 @@ export function seal(transaction: Uint8Array, header: TxHeader, headerSignature:
 
 /** Rebuilds the signed transaction from any t fragments of one seal, the way the node does. */
 export function open(fragments: FragmentSubmission[]): Uint8Array {
+  if (!fragments.length) throw invalid('Supply fragments from one sealed transaction.')
   const { header, n, t } = fragments[0]!
-  const chosen = fragments.slice(0, t)
-  if (chosen.length < t || new Set(chosen.map(f => f.index)).size < t) throw invalid(`Need ${t} distinct fragments.`)
+  const chosen: FragmentSubmission[] = []
+  for (const fragment of fragments) {
+    if (!chosen.some(seen => seen.index === fragment.index)) chosen.push(fragment)
+    if (chosen.length === t) break
+  }
+  if (chosen.length < t) throw invalid(`Need ${t} distinct fragments.`)
   const envelopes = chosen.map(f => fromBase64(f.fragment))
   const first = envelopes[0]!
   const length = new DataView(first.buffer, first.byteOffset).getUint32(13, true)

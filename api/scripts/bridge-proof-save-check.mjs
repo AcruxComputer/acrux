@@ -70,7 +70,7 @@ const state = { program: program.toBase58(), wallet: signer.publicKey.toBase58()
 const matches = (row, where = {}) => Object.entries(where).every(([key, expected]) => {
   if (key === 'AND') return expected.every(condition => matches(row, condition))
   if (key === 'OR') return expected.some(condition => matches(row, condition))
-  if (key === 'NOT') return !(Array.isArray(expected) ? expected.every(condition => matches(row, condition)) : matches(row, expected))
+  if (key === 'NOT') return !(Array.isArray(expected) ? expected.some(condition => matches(row, condition)) : matches(row, expected))
   const value = row[key]
   if (expected !== null && typeof expected === 'object' && !(expected instanceof Date)) return Object.entries(expected).every(([operator, limit]) => {
     if (operator === 'startsWith') return value.startsWith(limit)
@@ -80,6 +80,7 @@ const matches = (row, where = {}) => Object.entries(where).every(([key, expected
     if (operator === 'gt') return value > limit
     if (operator === 'in') return limit.includes(value)
     if (operator === 'notIn') return !limit.includes(value)
+    if (operator === 'not' && typeof limit === 'object' && limit !== null) return !matches(row, { [key]: limit })
     if (operator === 'not') return value !== limit
     throw new Error(`Unsupported Prisma comparison ${operator}`)
   })
@@ -100,6 +101,7 @@ function rows(values, args = {}) {
 }
 const sequenceOf = where => Number(where.program_sequence.sequence)
 const db = {
+  bridgeRefund: { findMany: async () => [] },
   bridgeRelayerState: {
     upsert: async ({ update }) => {
       if (update.savedWithdrawalSequence !== undefined) assert.ok(inTransaction, 'The saved cursor must change inside the proof transaction.')

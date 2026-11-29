@@ -5,7 +5,9 @@ import anchor from '@coral-xyz/anchor'
 import { Connection, PublicKey, SystemProgram } from '@solana/web3.js'
 import { chainDir, devKeypair } from './dev-keys.mjs'
 
-export const RPC_URL = 'http://127.0.0.1:4990'
+const port = Number(process.env.ACRUX_TEST_RPC_PORT ?? 4990)
+if (!Number.isInteger(port) || port < 1 || port > 65510) throw new Error('Invalid local test RPC port')
+export const RPC_URL = `http://127.0.0.1:${port}`
 export const idl = JSON.parse(readFileSync(join(chainDir, 'target/idl/hub_registry.json'), 'utf8'))
 export const programId = new PublicKey(idl.address)
 

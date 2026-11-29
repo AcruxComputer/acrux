@@ -33,7 +33,7 @@ use tokio::sync::{mpsc, RwLock};
 mod lane_protocol;
 
 /// Two minutes of 50 ms slots for followers catching up over an ordinary remote connection.
-const FOLLOWER_SLOTS: u64 = 2_400;
+pub(crate) const FOLLOWER_SLOTS: u64 = 2_400;
 
 #[derive(Default)]
 struct LocalSlot {
@@ -312,6 +312,32 @@ mod proposer_stake_tests {
         }).collect();
         ProposerConfig { seed:"9".into(),windows_per_epoch:96,identities,hubs,epoch_slots:256,stake_from_slot:Some(512),genesis_stake_lamports:Some(100_000_000),admission_from_slot:None }
     }
+    #[test]
+    fn signed_measurement_at_epoch_boundary_is_discarded_without_losing_the_member() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[37;32]);
+        let sender = key.verifying_key().to_bytes();
+        let mut schedules = ProposerSchedules::new(config()).unwrap();
+        let identity = Pubkey::new_from_array(sender);
+        schedules.catalog.push(identity.to_string());
+        let member = crate::execution::AdmissionMember { identity, hub:"FRA".into(), stake:100, admitted_at_epoch:1 };
+        for epoch in 3..=4 {
+            schedules.admissions.insert(epoch, crate::execution::AdmissionSnapshot { epoch, cutoff_slot:epoch*256-128, members:vec![member.clone()] });
+        }
+        let schedules = std::sync::RwLock::new(schedules);
+        let check = |epoch, started, hub:&str| {
+            let snapshot = bincode::serialize(&crate::exchange_metrics::ExchangeReport::default()).unwrap();
+            let body = Wire::ExchangeMetrics { epoch, snapshot };
+            let signature = crypto::sign_bytes(&key, &encode(&body).unwrap());
+            let bytes = encode(&Envelope { from:12, body, signature }).unwrap();
+            verify_exchange_report(sender,hub,Some(&[0]),&bytes,&schedules,started)
+        };
+        assert!(check(3,255,"FRA").unwrap().is_some());
+        assert!(check(3,256,"FRA").unwrap().is_none());
+        assert!(check(4,256,"FRA").unwrap().is_some());
+        assert!(check(3,256,"NYC").is_err());
+        assert!(check(4,255,"FRA").is_err());
+        assert!(check(3,320,"FRA").is_err());
+    }
     fn delegation(executor: &mut SvmExecutor, config: &ProposerConfig, deactivation_epoch: u64) {
         let vote = crate::execution::genesis_vote_address(&config.identities[0].parse().unwrap());
         let state = StakeStateV2::Stake(Meta::default(),Stake { delegation:Delegation {
@@ -334,7 +360,9 @@ mod proposer_stake_tests {
         let mut executor = executor(&config);
         let mut schedules = ProposerSchedules::new(config).unwrap();
         let current = serde_json::to_vec(&schedules.epoch(2).unwrap()).unwrap();
+        let checkpoint = executor.checkpoint();
         delegation(&mut executor,&schedules.config,u64::MAX);
+        assert_eq!(executor.stake_weights_at(Some(&checkpoint), 4).unwrap()[0], 100_000_000);
         assert!(!schedules.ready(4 * 256 / 16));
         schedules.learn(4,executor.stake_weights(4).unwrap()).unwrap();
         assert_eq!(serde_json::to_vec(&schedules.epoch(2).unwrap()).unwrap(),current,"delegation cannot rewrite the current or already-frozen next epoch");
@@ -398,8 +426,8 @@ pub struct Network {
     final_times: Vec<u64>,
     /// Fault Lab only: node zero's time to finalized for each cblock, for the run's yardstick.
     final_cblocks: BTreeMap<u64, u64>,
-    finalized: BTreeSet<u64>,
-    skipped: BTreeSet<u64>,
+    finalized: crate::observer::CblockCounter,
+    skipped: crate::observer::CblockCounter,
     slot_views: BTreeMap<u64, Value>,
     senders: Vec<Keypair>,
     traffic_seq: u64,
@@ -413,7 +441,7 @@ pub struct Network {
     /// Admission keys by target slot, dropped once their blockhash can no longer be valid.
     admission_slots: BTreeMap<u64, Vec<String>>,
     progress: Arc<std::sync::Mutex<Progress>>,
-    observed_final: Arc<std::sync::Mutex<BTreeSet<u64>>>,
+    observed_final: Arc<std::sync::Mutex<crate::observer::CblockCounter>>,
     /// Finalization events waiting for their cblock's state to reach the disk (`state::durable`).
     held_finals: Vec<Telemetry>,
     /// Validator 0's cblock hash preimages (all but the outbox root) and outboxes, for the proofs.
@@ -425,13 +453,12 @@ pub struct Network {
     /// The finalized frontier whose ancestor proofs are prepared and whose checkpoint is queued.
     proof_prepared_through: Option<u64>,
     /// Finalized Solana bridge deposits by sequence, as the deposit reader found them.
-    bridge_deposits: Arc<std::sync::Mutex<BTreeMap<u64, crate::execution::BridgeCredit>>>,
+    bridge_deposits: crate::bridge::Deposits,
     /// Solana's `getRecentPerformanceSamples`: one sample a minute of the slots and transactions
     /// validator 0 executed, newest last, at most 720 (twelve hours).
     performance: VecDeque<Value>,
     performance_mark: (Instant, u64, u64),
     executed_count: (u64, u64),
-    observed_skip: Arc<std::sync::Mutex<BTreeSet<u64>>>,
     /// Per window: when each node voted for the previous window's last cblock and emitted ParentReady.
     handover_trace: Arc<std::sync::Mutex<BTreeMap<u64, Vec<(usize, &'static str, Instant)>>>>,
     state_checks: Arc<std::sync::Mutex<StateChecks>>,
@@ -470,7 +497,6 @@ pub struct Network {
 struct FactsCursor {
     commit_slot: u64,
     spread_index: usize,
-    final_index: usize,
     updated: Option<Instant>,
 }
 /// What proposer `q` carries in slot `s`: the transactions and fragments due by `s` whose blockhash
@@ -708,6 +734,7 @@ impl Network {
             let mut state = gateway.write().await;
             state.bridge_archive = Some(archive.store.clone());
             state.archived_withdrawals = archive.withdrawals.clone();
+            state.archived_refunds = archive.refunds.clone();
             state.epoch_cblock_proofs = archive.epochs.clone();
             state.bridge_program = genesis.as_ref().and_then(|g| g.bridge.as_ref()).map(|rule| rule.program.to_string());
             state.bridge_epoch_slots = genesis.as_ref().and_then(|g| g.bridge.as_ref()).map(|rule| rule.epoch_slots);
@@ -806,6 +833,7 @@ impl Network {
                         executor.set_bridge_minimums(bridge.from_slot, bridge.min_withdrawal.iter().map(|(mint, amount)| crate::execution::MinimumWithdrawal { mint: *mint, amount: *amount }).collect());
                         if let Some(native) = bridge.native_cutover()? { executor.set_native_cutover(native); } if let Some(slot) = bridge.native_mint_from_slot { executor.set_native_mint_from(slot); } if let Some(slot) = bridge.genesis_step_from_slot { executor.set_genesis_step_from(slot); } if let Some(slot) = bridge.rules_from_slot { executor.set_rules_from(slot); }
                         if let Some(fee_burn) = bridge.fee_burn_activation()? { executor.set_fee_burn_config(fee_burn); }
+                        if let Some(slot) = bridge.credit_refund_activation()? { executor.set_credit_refund_from(slot); }
                         if let Some(admission)=bridge.admission_config(&admission_genesis)? {executor.set_admission_config(admission);}
                         if let Some((from_slot, genesis_stake_lamports)) = bridge.stake_activation()? {
                             executor.set_stake_config(crate::execution::StakeConfig { from_slot, epoch_slots: bridge.epoch_slots, genesis_stake_lamports, identities: identities.iter().map(|identity| identity.parse()).collect::<std::result::Result<Vec<_>, _>>()? });
@@ -823,6 +851,7 @@ impl Network {
                         executor.set_bridge_minimums(bridge.from_slot, bridge.min_withdrawal.iter().map(|(mint, amount)| crate::execution::MinimumWithdrawal { mint: *mint, amount: *amount }).collect());
                         if let Some(native) = bridge.native_cutover()? { executor.set_native_cutover(native); } if let Some(slot) = bridge.native_mint_from_slot { executor.set_native_mint_from(slot); } if let Some(slot) = bridge.genesis_step_from_slot { executor.set_genesis_step_from(slot); } if let Some(slot) = bridge.rules_from_slot { executor.set_rules_from(slot); }
                         if let Some(fee_burn) = bridge.fee_burn_activation()? { executor.set_fee_burn_config(fee_burn); }
+                        if let Some(slot) = bridge.credit_refund_activation()? { executor.set_credit_refund_from(slot); }
                         if let Some(admission)=bridge.admission_config(&admission_genesis)? {executor.set_admission_config(admission);}
                         if let Some((from_slot, genesis_stake_lamports)) = bridge.stake_activation()? {
                             executor.set_stake_config(crate::execution::StakeConfig { from_slot, epoch_slots: bridge.epoch_slots, genesis_stake_lamports, identities: identities.iter().map(|identity| identity.parse()).collect::<std::result::Result<Vec<_>, _>>()? });
@@ -979,7 +1008,8 @@ impl Network {
         if let Some(receiver)=external_ingress {
             tokio::spawn(member_votes(receiver,transport.clone(),proposers.clone(),gateway.clone(),observer.clone(),genesis.as_ref().and_then(|g|g.bridge.clone())));
         }
-        let bridge_deposits = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let next_credit = nodes[0].executor.as_ref().unwrap().next_credit();
+        let bridge_deposits = Arc::new(std::sync::Mutex::new(crate::bridge::DepositCache::new(next_credit, nodes.len())));
         let bridge_prunes = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
         if let (Some(bridge), Some(urls)) = (genesis.as_ref().and_then(|g| g.bridge.clone()), bridge_rpc_urls) {
             tokio::spawn(crate::bridge::read_deposits(urls, bridge.program, bridge_deposits.clone(), gateway.clone(), bridge_prunes.clone()));
@@ -1006,8 +1036,8 @@ impl Network {
             samples: vec![],
             final_times: vec![],
             final_cblocks: BTreeMap::new(),
-            finalized: BTreeSet::new(),
-            skipped: BTreeSet::new(),
+            finalized: Default::default(),
+            skipped: Default::default(),
             slot_views: BTreeMap::new(),
             senders,
             traffic_seq: 0,
@@ -1020,7 +1050,7 @@ impl Network {
             admissions: BTreeMap::new(),
             admission_slots: BTreeMap::new(),
             progress: Arc::new(std::sync::Mutex::new(Progress::default())),
-            observed_final: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            observed_final: Default::default(),
             held_finals: Vec::new(),
             cblock_preimages: BTreeMap::new(),
             bridge_proofs,
@@ -1031,7 +1061,6 @@ impl Network {
             performance: VecDeque::new(),
             performance_mark: (Instant::now(), 0, 0),
             executed_count: (0, 0),
-            observed_skip: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             handover_trace: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             state_checks: Arc::new(std::sync::Mutex::new(StateChecks::default())),
             io_handle: tokio::runtime::Handle::current(),
@@ -1085,7 +1114,7 @@ impl Network {
         })).collect::<Vec<_>>();
         Ok(json!({"rulesFromSlot":rule.and_then(|rule|rule.rules_from_slot),"passPercent":acrux_execution::rules::PASS_PERCENT as u64,
             "knownKeys":acrux_execution::rules::KNOWN_KEYS,"nodeVersion":env!("CARGO_PKG_VERSION"),
-            "genesis":{"genesisStepFromSlot":rule.and_then(|rule|rule.genesis_step_from_slot),"nativeMintFromSlot":rule.and_then(|rule|rule.native_mint_from_slot)},
+            "genesis":{"genesisStepFromSlot":rule.and_then(|rule|rule.genesis_step_from_slot),"nativeMintFromSlot":rule.and_then(|rule|rule.native_mint_from_slot),"creditRefundFromSlot":rule.and_then(|rule|rule.credit_refund_from_slot)},
             "rules":rules}))
     }
     fn validator_set_json(&self,epoch:u64)->Result<Value> {
@@ -1176,7 +1205,12 @@ impl Network {
             .filter(|v| v.vote.slot == c && v.vote.hash == Some(block.hash) && matches!(v.vote.kind, consensus::VoteKind::Notar | consensus::VoteKind::Finalize))
             .map(|v| json!({"validator": v.vote.validator, "kind": if v.vote.kind == consensus::VoteKind::Finalize { "finalize" } else { "notar" }, "signature": B64.encode(&v.signature)}))
             .collect::<Vec<_>>();
-        let proof = json!({
+        let executor = self.nodes[0].executor.as_ref().unwrap();
+        let checkpoint = self.nodes[0].checkpoints.get(&c).context("Refund proof checkpoint is missing")?;
+        let refunds = executor.credit_refunds_at(checkpoint,c)?;
+        let next_refund_sequence = executor.next_refund_sequence_at(checkpoint)?;
+        let refund_from = executor.credit_refund_activation_at(checkpoint,c * 4)?;
+        let mut proof = json!({
             "consensusSlot": c, "epochSlots": epoch_slots, "chainId": self.genesis.as_ref().and_then(|g| g.bridge.as_ref()).expect("bridge proof requires bridge rule").chain_id, "hash": hex::encode(block.hash), "preimage": B64.encode(&preimage),
             "feeBurnFromSlot": self.genesis.as_ref().and_then(|g| g.bridge.as_ref()).and_then(|rule| rule.fee_burn_from_slot),
             "admissionFromSlot":self.genesis.as_ref().and_then(|g|g.bridge.as_ref()).and_then(|rule|rule.admission_from_slot),
@@ -1186,6 +1220,11 @@ impl Network {
             "validators":self.voting_set(c)?.0, "stakes":self.voting_set(c)?.1.iter().map(|stake|stake.to_string()).collect::<Vec<_>>(),
             "votes": votes,
         });
+        if let Some(from) = refund_from {
+            proof["creditRefundFromSlot"] = json!(from);
+            proof["nextRefundSequence"] = json!(next_refund_sequence.to_string());
+            proof["refunds"] = json!(refunds.iter().map(|refund| json!({"sequence":refund.sequence.to_string(),"reason":refund.reason})).collect::<Vec<_>>());
+        }
         let withdrawal = outbox.iter().any(|entry| matches!(entry, crate::bridge::OutboxEntry::Withdrawal { .. }));
         let archive = self.bridge_proofs.as_mut().expect("bridge proof archive configured");
         let archived = archive.keep(c, c * 4 / epoch_slots, withdrawal, &proof)?;
@@ -1243,8 +1282,12 @@ impl Network {
             if archive.withdrawals.contains_key(&c) {
                 gateway.archived_withdrawals.insert(c, archive.withdrawals[&c].clone());
                 let epoch = c * 4 / proof["epochSlots"].as_u64().expect("proof epochSlots");
-                gateway.epoch_cblock_proofs.entry(epoch).or_insert(c);
+                if archive.epochs.get(&epoch) == Some(&c) { gateway.epoch_cblock_proofs.entry(epoch).or_insert(c); }
             }
+        }
+        for refund in proof.get("refunds").and_then(Value::as_array).into_iter().flatten() {
+            let sequence = refund["sequence"].as_str().expect("refund sequence").parse::<u64>().expect("refund sequence u64");
+            gateway.archived_refunds.insert(sequence,archive.refunds[&sequence].clone());
         }
         gateway.keep_cblock_proof(c, proof);
     }
@@ -1258,7 +1301,7 @@ impl Network {
             return vec![];
         }
         let next = self.nodes[id].executor.as_ref().unwrap().next_credit();
-        self.bridge_deposits.lock().unwrap().range(next..).take(16).map(|(_, c)| c.clone()).collect()
+        self.bridge_deposits.lock().unwrap().records.range(next..).take(16).map(|(_, c)| c.clone()).collect()
     }
     fn window_json(&self, number: u64) -> Result<Value> {
         let schedules=self.proposers.read().unwrap();
@@ -1300,11 +1343,10 @@ impl Network {
         let ingress_profile = self.profile.clone();
         let ingress_exchange = self.exchange.clone();
         let ingress_bases = window_bases.clone();
-        // Each validator verifies its own data on its own queue, so a validator that falls behind
-        // delays only itself, never the other validators' intake or the commitment path.
+        // Each verifier absorbs bursts independently. A full queue backpressures transport intake.
         let mut data_txs = Vec::with_capacity(12);
         for destination in senders.iter().cloned() {
-            let (data_tx, mut receiver) = mpsc::unbounded_channel::<Received>();
+            let (data_tx, mut receiver) = mpsc::channel::<Received>(4096);
             data_txs.push(data_tx);
             let keys = verification_keys.clone();
             let schedule = schedule_ids.clone();
@@ -1373,7 +1415,7 @@ impl Network {
             while let Some(packet) = incoming.recv().await {
                 if packet.payload.get(8..12) != Some(commit_tag.as_slice()) && packet.payload.get(8..12)!=Some(receipt_tag.as_slice())
                     && !attest_tag.as_ref().is_some_and(|tag|packet.payload.get(8..12)==Some(tag.as_slice()) && (local_agreement || lane_from.is_some_and(|from|packet.payload.get(12..20).is_some_and(|bytes|u64::from_le_bytes(bytes.try_into().unwrap())>=from)))) {
-                    if data_txs[packet.to].send(packet).is_err() {
+                    if data_txs[packet.to].send(packet).await.is_err() {
                         return;
                     }
                     continue;
@@ -1475,8 +1517,8 @@ impl Network {
                     samples: vec![],
                     final_times: vec![],
                     final_cblocks: BTreeMap::new(),
-                    finalized: BTreeSet::new(),
-                    skipped: BTreeSet::new(),
+                    finalized: Default::default(),
+                    skipped: Default::default(),
                     slot_views: BTreeMap::new(),
                     senders: if id == 0 {
                         std::mem::take(&mut self.senders)
@@ -1504,7 +1546,6 @@ impl Network {
                     performance: VecDeque::new(),
                     performance_mark: (Instant::now(), 0, 0),
                     executed_count: (0, 0),
-                    observed_skip: self.observed_skip.clone(),
                     handover_trace: self.handover_trace.clone(),
                     state_checks: self.state_checks.clone(),
                     io_handle: self.io_handle.clone(),
@@ -1627,7 +1668,6 @@ impl Network {
             if let Some(slot) = event.slot {
                 if event.kind == "cblock.certificate" && event.data["kind"] == "skip" {
                     self.skipped.insert(slot / 4);
-                    self.observed_skip.lock().unwrap().insert(slot / 4);
                 }
                 if node == 0 && event.kind == "cblock.finalized" { self.finalized.insert(slot / 4); }
                 // These local seeds only support node zero's own slot-start and execution views.
@@ -1691,9 +1731,16 @@ impl Network {
                 let cblock = event.slot.unwrap() / 4;
                 if self.observed_final.lock().unwrap().insert(cblock) {
                     self.keep_finalized(cblock).await;
-                    self.final_times.push(event.at);
+                    sample(&mut self.final_times, event.at);
+                    if let Some(facts) = self.facts.as_mut() { facts.finalization(event.at); }
                     if self.config.fault.is_some() { self.final_cblocks.insert(cblock, event.at); }
                 }
+            }
+            if let Some(prepared) = self.proof_prepared_through {
+                let floor = prepared.min(durable).saturating_sub(FOLLOWER_SLOTS / 4);
+                self.finalized.prune(floor);
+                self.skipped.prune(floor);
+                self.observed_final.lock().unwrap().prune(floor);
             }
             let prepared = self.pending_bridge_proofs.keys().copied().take_while(|c| *c <= durable).collect::<Vec<_>>();
             for c in prepared { self.record_proof(c).await; }
@@ -1923,8 +1970,6 @@ impl Network {
         let (spreads, spread_index) = self.exchange.spreads_from(self.facts_cursor.spread_index);
         self.facts_cursor.spread_index = spread_index;
         let arrivals = std::mem::take(&mut *self.attestation_arrivals.lock().unwrap());
-        let finals = self.final_times[self.facts_cursor.final_index..].to_vec();
-        self.facts_cursor.final_index = self.final_times.len();
         let facts = self.facts.as_mut().unwrap();
         for (link, gap) in gaps {
             match link {
@@ -1939,7 +1984,6 @@ impl Network {
                 facts.attestation(relative);
             }
         }
-        finals.into_iter().for_each(|f| facts.finalization(f));
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         let json = facts.json(utc(wall));
         self.exchange.prune_commit_times(until.saturating_sub(64));
@@ -2069,11 +2113,11 @@ impl Network {
                         let now = Instant::now();
                         if let Some(last) = self.last_slot_started {
                             let span = offset(now, last);
-                            self.samples.push(span);
+                            sample(&mut self.samples, span);
                             if s % 16 == 0 {
-                                self.handover_samples.push(span);
+                                sample(&mut self.handover_samples, span);
                             } else {
-                                self.within_window_samples.push(span);
+                                sample(&mut self.within_window_samples, span);
                             }
                         }
                         self.last_slot_started = Some(now);
@@ -2132,10 +2176,17 @@ impl Network {
             }
             // Keep node zero's local slots, windows and parent chain for the same follower window.
             if let Some(finalized) = node.votor.finalized() {
+                if self.genesis.as_ref().is_some_and(|g| g.bridge.is_some()) {
+                    if let Some(checkpoint) = node.checkpoints.get(&finalized.slot).filter(|_| node.executed_blocks.get(&finalized.slot) == Some(&finalized)) {
+                        let next = node.executor.as_ref().unwrap().next_credit_at(checkpoint);
+                        self.bridge_deposits.lock().unwrap().observe_finalized(id, next);
+                    }
+                }
                 let held_cblocks = if id == 0 { FOLLOWER_SLOTS / 4 } else { 64 };
                 let below = finalized.slot.saturating_sub(held_cblocks).min(proof_floor.unwrap_or(u64::MAX));
                 if below > node.votor.pruned_below() {
                     node.votor.prune(below);
+                    self.exchange.prune(id, below * 4);
                     if let Some(lanes)=&mut node.lanes {lanes.prune(below);}
                     node.lane_votes.retain(|_,signed|signed.vote.slot>=below);
                     node.lane_certificates.retain(|(_,slot,_,_),_|*slot>=below);
@@ -2691,6 +2742,9 @@ impl Network {
                 certificate,
                 proofs,
             } => {
+                if certificate.slot < self.nodes[id].votor.pruned_below() {
+                    return Ok(());
+                }
                 if self.nodes[id].seen_certificates.contains(&(
                     certificate.slot,
                     certificate.kind,
@@ -2708,7 +2762,13 @@ impl Network {
                     let message=vote_message(v,self.genesis.as_ref().and_then(|g|g.bridge.as_ref()))?;
                     let digest=crypto::hash(&[key.as_bytes().as_slice(),&message,&p.signature].concat());
                     if !verified_cached(digest) {crypto::verify_bytes(&key,&message,&p.signature)?;remember_verified(digest);}
-                    self.nodes[id].votes.insert(encode(v)?,p.clone());
+
+                }
+                let actions = self.nodes[id]
+                    .votor
+                    .receive(consensus::Message::Certificate(certificate.clone()))?;
+                for proof in &proofs {
+                    self.nodes[id].votes.insert(encode(&proof.vote)?, proof.clone());
                 }
                 let at = self.consensus_time(id, certificate.slot);
                 step.events.push(Telemetry {
@@ -2733,9 +2793,6 @@ impl Network {
                     certificate: certificate.clone(),
                     proofs: proofs.clone(),
                 };
-                let actions = self.nodes[id]
-                    .votor
-                    .receive(consensus::Message::Certificate(certificate.clone()))?;
                 let mut targets = self.proposer_ids(certificate.slot / 4)?;
                 if self.schedule_ready(certificate.slot / 4 + 1) { targets.extend(self.proposer_ids(certificate.slot / 4 + 1)?); }
                 targets.sort_unstable();
@@ -2926,7 +2983,7 @@ impl Network {
             let mut fragment_payloads = vec![];
             let mut slot_credits: Vec<crate::execution::BridgeCredit> = vec![];
             let bridge_open = self.bridge_open(s);
-            let deposits = self.bridge_deposits.lock().unwrap().clone();
+
             let mut parents = vec![];
             let mut complete = true;
             let mut invalid_reason = None;
@@ -2994,8 +3051,12 @@ impl Network {
                     let mut block = BlockPayload::decode(&plaintext)?;
                     // Every credit is a finalized deposit, from the bridge's first slot on.
                     ensure!(block.credits.is_empty() || bridge_open, "Bridge credit before the bridge's first slot");
-                    for credit in &block.credits {
-                        ensure!(deposits.get(&credit.sequence) == Some(credit), "Bridge credit with no finalized deposit");
+                    if !block.credits.is_empty() {
+                        let mut deposits = self.bridge_deposits.lock().unwrap();
+                        for credit in &block.credits {
+                            let Some(matches) = deposits.matches(credit) else { return Ok(None) };
+                            ensure!(matches, "Bridge credit with no finalized deposit");
+                        }
                     }
                     for t in &mut block.transactions {
                         let valid = self.nodes[id]
@@ -3017,10 +3078,11 @@ impl Network {
                         );
                         fragment_payloads.push((*q as u8, fragment));
                     }
-                    Ok((block.transactions, block.credits))
+                    Ok(Some((block.transactions, block.credits)))
                 })();
                 match checked {
-                    Ok((transactions, credits)) => {
+                    Ok(None) => { complete = false; break; }
+                    Ok(Some((transactions, credits))) => {
                         payloads.push((*q, transactions));
                         slot_credits.extend(credits);
                     }
@@ -3251,7 +3313,7 @@ impl Network {
             self.nodes[id].executor = Some(returned);
             let execution = result?;
             let executor = self.nodes[id].executor.as_ref().unwrap();
-            let decimals = |mint: &str| executor.account(mint).ok().flatten().and_then(|m| m.data.get(44).copied());
+            let decimals = |mint: &str| executor.account(mint).ok().flatten().and_then(|m| crate::solana::mint_decimals(&m.owner.to_string(), &m.data));
             for result in execution.results.iter().filter(|_| id == 0) {
                 let Some(bytes) = solana_bytes.get(&result.id) else { continue };
                 let Some(signature) = bincode::deserialize::<solana_sdk::transaction::VersionedTransaction>(bytes).ok().and_then(|tx| tx.signatures.first().map(|s| s.to_string())) else { continue };
@@ -3266,6 +3328,7 @@ impl Network {
                     bytes: bytes.clone(),
                     fee: result.base_fee + result.priority_fee + copies * self.config.inclusion_fee,
                     err: result.error.clone(),
+                    metadata: crate::solana::RpcMetadata { error: result.rpc_error.clone(), inner_instructions: result.inner_instructions.clone() },
                     logs: result.logs.clone(),
                     units: result.compute_units,
                     pre_balances: {
@@ -3430,7 +3493,7 @@ impl Network {
                     if outcome.is_none() && !fragment_info.contains_key(&h.id) {
                         continue;
                     }
-                    let mut tx = json!({"header":h,"state":if outcome.map_or(false,|r|r.success){"executed"}else{"failed"},"kind":"plain","n":source[&h.id].len(),"t":1,"receivers":self.window_json(w)?["proposers"],"fragments":source[&h.id].iter().map(|p|json!({"index":*p-1,"receiver":p,"slot":s,"proposer":p,"includedUs":at})).collect::<Vec<_>>(),"includedCount":source[&h.id].len(),"readableSlot":s,"executedSlot":s,"mergedPosition":position,"result":if outcome.map_or(false,|r|r.success){"success"}else{"error"},"logs":outcome.map(|r|r.logs.clone()).unwrap_or_default(),"failure":outcome.and_then(|r|r.error.clone()),"expiresAfterSlot":null,"finalization":null});
+                    let mut tx = json!({"header":h,"state":if outcome.map_or(false,|r|r.success){"executed"}else{"failed"},"kind":"plain","n":source[&h.id].len(),"t":1,"receivers":self.window_json(w)?["proposers"],"fragments":source[&h.id].iter().map(|p|json!({"index":*p-1,"receiver":p,"slot":s,"proposer":p,"includedUs":at})).collect::<Vec<_>>(),"includedCount":source[&h.id].len(),"readableSlot":s,"executedSlot":s,"mergedPosition":position,"result":if outcome.map_or(false,|r|r.success){"success"}else{"error"},"logs":outcome.map(|r|r.logs.clone()).unwrap_or_default(),"failure":outcome.and_then(|r|r.error.clone()),"rpcError":outcome.and_then(|r|r.rpc_error.clone()),"expiresAfterSlot":null,"finalization":null});
                     if let Some((n, t, inclusions)) = fragment_info.get(&h.id) {
                         tx = threshold_transaction(
                             h,
@@ -3598,9 +3661,12 @@ impl Network {
                     }));
                     // Voting can trail execution: read the epoch close from this cblock's own
                     // hashed checkpoint, not the marker of a later executed epoch.
-                    if let Some(burn) = self.nodes[id].executor.as_ref().unwrap().fee_burn_at(self.nodes[id].checkpoints.get(&i).context("Bridge cblock checkpoint is missing")?, i)? {
+                    let executor = self.nodes[id].executor.as_ref().unwrap();
+                    let checkpoint = self.nodes[id].checkpoints.get(&i).context("Bridge cblock checkpoint is missing")?;
+                    if let Some(burn) = executor.fee_burn_at(checkpoint, i)? {
                         outbox.push(crate::bridge::OutboxEntry::FeeBurn { epoch:burn.epoch,amount:burn.amount });
                     }
+                    outbox.extend(executor.credit_refunds_at(checkpoint,i)?.into_iter().map(|refund| crate::bridge::OutboxEntry::Refund {sequence:refund.sequence}));
                     let root = crate::bridge::outbox_root(&outbox);
                     witness_outbox_root = Some(root);
                     let hash = crypto::hash(&[preimage.as_slice(), &root].concat());
@@ -4031,7 +4097,7 @@ impl Network {
                         "cutoverSlot": supply.cutover_slot, "mint": supply.solana_mint.to_string(), "scale": supply.lamports_per_base_unit.to_string(),
                         "reserveLamports": supply.reserve_lamports.to_string(), "creditedLamports": supply.credited_lamports.to_string(),
                         "withdrawnLamports": supply.withdrawn_lamports.to_string(), "circulatingLamports": supply.circulating_lamports.to_string(),
-                        "feeBurnedLamports": supply.fee_burned_lamports.to_string(),
+                        "feeBurnedLamports": supply.fee_burned_lamports.to_string(), "refundedBaseUnits": supply.refunded_base_units.to_string(),
                     })))
                 })();
                 let _ = reply.send(result.map_err(|e| e.to_string()));
@@ -4049,10 +4115,13 @@ impl Network {
     /// A snapshot must not expose finality beyond the durable checkpoint. Follow the actual
     /// parent chain, since a skipped window can make the preceding numeric cblock an orphan.
     fn finalized_checkpoint(&self) -> Result<BlockRef> {
+        self.finalized_checkpoint_through(crate::state::durable())
+    }
+
+    fn finalized_checkpoint_through(&self, limit: u64) -> Result<BlockRef> {
         let node = &self.nodes[0];
         let mut block = node.votor.finalized().context("Nothing finalized yet")?;
-        let durable = crate::state::durable();
-        while block.slot > durable {
+        while block.slot > limit {
             block = if block.slot % 4 == 0 {
                 node.windows.get(&(block.slot / 4)).and_then(|w| w.parent)
             } else {
@@ -4205,8 +4274,8 @@ impl Network {
             executor: node.executor.as_ref().unwrap().snapshot_meta(checkpoint),
             threshold: threshold.clone(),
             senders: self.senders.iter().map(|k| k.to_base58_string()).collect(),
-            finalized_cblocks: self.counter_base.0 + self.finalized.len() as u64,
-            skips: self.counter_base.1 + self.skipped.len() as u64,
+            finalized_cblocks: self.counter_base.0 + self.finalized.count(),
+            skips: self.counter_base.1 + self.skipped.count(),
             genesis_hash: self.genesis_hash.clone(),
             saved_at_ms: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
         };
@@ -4484,20 +4553,25 @@ impl Network {
             let n = &self.nodes[0];
             json!({"gatewaySlots":g.slots.len(),"gatewayTransactions":g.transactions.len(),"gatewayTransactionsByCblock":g.transactions_by_cblock.values().map(|v|v.len()).sum::<usize>(),"gatewayHistory":g.history.len(),"node0Slots":n.slots.len(),"node0Votes":n.votes.len(),"node0Windows":n.windows.len(),"node0ExecutedBlocks":n.executed_blocks.len(),"node0SeenCertificates":n.seen_certificates.len(),"node0Votor":n.votor.sizes(),"node0Checkpoints":n.checkpoints.len(),"node0Mempool":n.mempool.len()})
         };
-        let report = json!({"handoverTrace":handover_trace,"memory":memory,"proposerWithinWindowPacingUs":facts["slotPacingUs"],"proposerHandoverGapUs":facts["handoverUs"],"facts":facts,"slotPacingUs":stats(&self.samples),"withinWindowPacingUs":stats(&self.within_window_samples),"windowHandoverGapUs":stats(&self.handover_samples),"commitSpreadUs":stats(&self.exchange.spreads()),"omittedCommitments":self.exchange.omitted_commitments(),"finalizationUs":stats(&self.final_times),"finalizedCblocks":self.finalized.len(),"skippedCblocks":self.skipped.len(),"validatorLastExecuted":self.nodes.iter().map(|n|n.last_executed).collect::<Vec<_>>(),"validatorDebug":validator_debug,"validatorExecutedCblocks":self.nodes.iter().map(|n|n.executed_blocks.len()).collect::<Vec<_>>(),"validatorFinalizedConsensusSlot":self.nodes.iter().map(|n|n.votor.finalized().map(|block|block.slot)).collect::<Vec<_>>(),"generatedTransactions":self.traffic_seq,"maximumExecutionSkewSlots":maximum_skew,"maximumExecutionLagSlots":maximum_lag,"currentExecutionSkewSlots":current_skew,"comparedStateHashHeights":compared_heights,"mismatchingStateHashHeights":mismatching_heights,"onlineStateHashChecks":self.state_checks.lock().unwrap().checked,"allValidatorsStateHashHeights":all_validators_heights,"receivedPackets":self.received_packets,"observedAttestations":self.nodes.iter().map(|n|n.slots.values().map(|s|s.attest.len()).sum::<usize>()).collect::<Vec<_>>(),"observedShreds":self.nodes.iter().map(|n|n.slots.values().map(|s|s.shreds.values().map(|v|v.len()).sum::<usize>()).sum::<usize>()).collect::<Vec<_>>(),"stateHashes":self.nodes.iter().map(|n|n.executor.as_ref().unwrap().state_hash()).collect::<Vec<_>>(),"recentOwnVotes":self.nodes.iter().map(|n|n.votes.values().filter(|v|n.votor.own_at(v.vote.slot)==Some(v.vote.validator)&&n.windows.keys().next_back().map_or(true,|w|v.vote.slot+4>=w*4)).map(|v|v.vote.clone()).collect::<Vec<_>>()).collect::<Vec<_>>()});
+        let report = json!({"handoverTrace":handover_trace,"memory":memory,"proposerWithinWindowPacingUs":facts["slotPacingUs"],"proposerHandoverGapUs":facts["handoverUs"],"facts":facts,"slotPacingUs":stats(&self.samples),"withinWindowPacingUs":stats(&self.within_window_samples),"windowHandoverGapUs":stats(&self.handover_samples),"commitSpreadUs":stats(&self.exchange.spreads()),"omittedCommitments":self.exchange.omitted_commitments(),"finalizationUs":stats(&self.final_times),"finalizedCblocks":self.finalized.count(),"skippedCblocks":self.skipped.count(),"validatorLastExecuted":self.nodes.iter().map(|n|n.last_executed).collect::<Vec<_>>(),"validatorDebug":validator_debug,"validatorExecutedCblocks":self.nodes.iter().map(|n|n.executed_blocks.len()).collect::<Vec<_>>(),"validatorFinalizedConsensusSlot":self.nodes.iter().map(|n|n.votor.finalized().map(|block|block.slot)).collect::<Vec<_>>(),"generatedTransactions":self.traffic_seq,"maximumExecutionSkewSlots":maximum_skew,"maximumExecutionLagSlots":maximum_lag,"currentExecutionSkewSlots":current_skew,"comparedStateHashHeights":compared_heights,"mismatchingStateHashHeights":mismatching_heights,"onlineStateHashChecks":self.state_checks.lock().unwrap().checked,"allValidatorsStateHashHeights":all_validators_heights,"receivedPackets":self.received_packets,"observedAttestations":self.nodes.iter().map(|n|n.slots.values().map(|s|s.attest.len()).sum::<usize>()).collect::<Vec<_>>(),"observedShreds":self.nodes.iter().map(|n|n.slots.values().map(|s|s.shreds.values().map(|v|v.len()).sum::<usize>()).sum::<usize>()).collect::<Vec<_>>(),"stateHashes":self.nodes.iter().map(|n|n.executor.as_ref().unwrap().state_hash()).collect::<Vec<_>>(),"recentOwnVotes":self.nodes.iter().map(|n|n.votes.values().filter(|v|n.votor.own_at(v.vote.slot)==Some(v.vote.validator)&&n.windows.keys().next_back().map_or(true,|w|v.vote.slot+4>=w*4)).map(|v|v.vote.clone()).collect::<Vec<_>>()).collect::<Vec<_>>()});
         std::fs::write(
             Path::new(&self.config.store_path).join("last-run.json"),
             serde_json::to_vec_pretty(&report)?,
         )?;
         println!(
             "{}",
-            json!({"report":Path::new(&self.config.store_path).join("last-run.json"),"finalizedCblocks":self.finalized.len(),"skips":self.skipped.len(),"slotPacingUs":report["slotPacingUs"]})
+            json!({"report":Path::new(&self.config.store_path).join("last-run.json"),"finalizedCblocks":self.finalized.count(),"skips":self.skipped.count(),"slotPacingUs":report["slotPacingUs"]})
         );
         Ok(())
     }
 }
 fn attestation_value(a: &Attestation, sig: &[u8], sent: u64, arrivals: Vec<Value>) -> Value {
     json!({"slot":a.slot,"proposer":a.proposer,"pi":a.pi.iter().map(|h|h.map(hex::encode)).collect::<Vec<_>>(),"key":B64.encode(a.key),"signature":bs58::encode(sig).into_string(),"sentUs":sent,"validatorArrivals":arrivals})
+}
+// Keep a rolling sample for the run report; compact in batches to amortize copies.
+fn sample(values: &mut Vec<u64>, value: u64) {
+    if values.len() == 8192 { values.drain(..4096); }
+    values.push(value);
 }
 fn stats(values: &[u64]) -> Value {
     if values.is_empty() {
@@ -4537,41 +4611,43 @@ fn catalog_key(schedules:&ProposerSchedules,id:usize)->Result<ed25519_dalek::Ver
 }
 /// Members submit the same signed proposer envelopes as genesis actors. The link boundary
 /// validates the frozen identity, scheduled role and recipients before any validator sees them.
-fn verify_exchange_report(input:&crate::external::ExternalIngress,schedules:&std::sync::RwLock<ProposerSchedules>,started:u64)->Result<(String,crate::exchange_metrics::ExchangeReport)> {
+fn verify_exchange_report(sender:[u8;32],hub:&str,recipients:Option<&[usize]>,bytes:&[u8],schedules:&std::sync::RwLock<ProposerSchedules>,started:u64)->Result<Option<(String,crate::exchange_metrics::ExchangeReport)>> {
     use bincode::Options;
-    ensure!(input.envelope.len()<=128*1024 && input.recipients.as_deref()==Some(&[0]),"Invalid measurement report route or size");
-    let envelope:Envelope=decode(&input.envelope)?;
+    ensure!(bytes.len()<=128*1024 && recipients==Some(&[0]),"Invalid measurement report route or size");
+    let envelope:Envelope=decode(bytes)?;
     let frozen=schedules.read().unwrap();
-    let identity=bs58::encode(input.identity).into_string();
+    let identity=bs58::encode(sender).into_string();
     ensure!(frozen.catalog.get(envelope.from)==Some(&identity)&&envelope.from>=12,"Invalid measurement reporter");
-    crypto::verify_bytes(&ed25519_dalek::VerifyingKey::from_bytes(&input.identity)?,&encode(&envelope.body)?,&envelope.signature)?;
+    crypto::verify_bytes(&ed25519_dalek::VerifyingKey::from_bytes(&sender)?,&encode(&envelope.body)?,&envelope.signature)?;
     let Wire::ExchangeMetrics{epoch,snapshot}=envelope.body else{unreachable!()};
-    ensure!(epoch==started*4/frozen.config.epoch_slots,"Measurement report is outside the current epoch");
+    let current_epoch=started*4/frozen.config.epoch_slots;
+    ensure!(epoch<=current_epoch && current_epoch-epoch<=1,"Measurement report is outside the current or preceding epoch");
     let set=frozen.admissions.get(&epoch).context("Measurement epoch is not finalized")?;
-    ensure!(set.members.iter().any(|member|member.identity.to_bytes()==input.identity&&member.hub==input.hub),"Measurement reporter is not admitted");
-    let report:crate::exchange_metrics::ExchangeReport=bincode::DefaultOptions::new().with_fixint_encoding().with_limit(128*1024).reject_trailing_bytes().deserialize(&snapshot)?;
+    ensure!(set.members.iter().any(|member|member.identity.to_bytes()==sender&&member.hub==hub),"Measurement reporter is not admitted");
+    let mut report:crate::exchange_metrics::ExchangeReport=bincode::DefaultOptions::new().with_fixint_encoding().with_limit(128*1024).reject_trailing_bytes().deserialize(&snapshot)?;
     ensure!(report.pairs.len()<=31&&report.spreads.len()<=1&&report.arrivals.len()<=390,"Measurement report has too many rows");
     let valid_samples=|samples:&[(u64,u64)]|samples.len()<=128&&samples.iter().all(|(sequence,value)|*sequence>0&&*value<=600_000_000)&&samples.windows(2).all(|pair|pair[0].0<pair[1].0);
     let mut pairs=BTreeSet::new();
     for row in &report.pairs {
-        ensure!(row.hub==input.hub&&row.members[0]==identity&&row.members[0]<row.members[1]&&pairs.insert(row.members.clone())&&valid_samples(&row.values),"Invalid pair measurements");
-        ensure!(row.members.iter().all(|identity|set.members.iter().any(|member|member.hub==input.hub&&member.identity.to_string()==*identity)
+        ensure!(row.hub==hub&&row.members[0]==identity&&row.members[0]<row.members[1]&&pairs.insert(row.members.clone())&&valid_samples(&row.values),"Invalid pair measurements");
+        ensure!(row.members.iter().all(|identity|set.members.iter().any(|member|member.hub==hub&&member.identity.to_string()==*identity)
             &&!frozen.config.identities.contains(identity)),"Pair measurement names another hub or a hosted member");
     }
     for row in &report.spreads {
-        ensure!(row.hub==input.hub&&valid_samples(&row.values)&&set.members.iter().filter(|member|member.hub==input.hub).all(|member|!frozen.config.identities.contains(&member.identity.to_string())),"Invalid external hub spread");
+        ensure!(row.hub==hub&&valid_samples(&row.values)&&set.members.iter().filter(|member|member.hub==hub).all(|member|!frozen.config.identities.contains(&member.identity.to_string())),"Invalid external hub spread");
     }
+    report.arrivals.retain(|row|row.slot.saturating_add(128)>=started*4 && row.slot<=started*4+32);
     for row in &report.arrivals {
         // A report carries its member's recent rows; those older than the window it is judged in are
         // left out rather than voiding the rest. start_us and arrived_us are offsets from the
         // member's own start and grow without bound; only the arrival relative to the start is a duration.
-        if row.slot.saturating_add(128)<started*4 || row.slot>started*4+32 { continue }
         ensure!((1..=3).contains(&row.proposer)&&(1..=3).contains(&row.receiver)&&row.proposer!=row.receiver
             &&row.relative_to_start_us.unsigned_abs()<=600_000_000,"Invalid reported commitment arrival");
         let ids=frozen.ids(row.slot/16)?;
-        ensure!(ids[row.receiver-1]==envelope.from&&frozen.window(row.slot/16)?.hub_code==input.hub,"Commitment arrival names another receiver");
+        ensure!(ids[row.receiver-1]==envelope.from&&frozen.window(row.slot/16)?.hub_code==hub,"Commitment arrival names another receiver");
     }
-    Ok((identity,report))
+    // A signed observation may arrive just after its epoch ends. Never publish it into the new epoch.
+    Ok((epoch==current_epoch).then_some((identity,report)))
 }
 async fn member_votes(mut incoming:mpsc::Receiver<acrux_transport::external::ExternalIngress>,transport:Arc<LocalTransport>,
     schedules:Arc<std::sync::RwLock<ProposerSchedules>>,gateway:crate::gateway::SharedGateway,observer:crate::observer::Observer,bridge:Option<crate::genesis::BridgeConfig>) {
@@ -4579,16 +4655,20 @@ async fn member_votes(mut incoming:mpsc::Receiver<acrux_transport::external::Ext
     while let Some(input)=incoming.recv().await {
         let started=gateway.read().await.current_window["number"].as_u64().unwrap_or(0)*4;
         if input.envelope.get(8..12)==Some(14u32.to_le_bytes().as_slice()) {
-            let checked=verify_exchange_report(&input,&schedules,started);
+            let checked=verify_exchange_report(input.identity,&input.hub,input.recipients.as_deref(),&input.envelope,&schedules,started);
             match checked {
-                Ok((identity,mut report))=>{
+                Ok(None)=>continue,
+                Ok(Some((identity,mut report)))=>{
                     let now=Instant::now();reported.retain(|_,at:&mut Instant|now.saturating_duration_since(*at)<Duration::from_secs(10));
                     if reported.get(&identity).is_some_and(|at|now.saturating_duration_since(*at)<Duration::from_secs(1)) {input.reject("Measurement report rate exceeded");continue}
                     reported.insert(identity.clone(),now);
                     let arrivals=std::mem::take(&mut report.arrivals);
                     let mut events=vec![];
-                    let engine={
+                    {
                         let state=gateway.read().await;
+                        let window=state.current_window["number"].as_u64().unwrap_or(0);
+                        let epoch_slots=schedules.read().unwrap().config.epoch_slots;
+                        if window*16/epoch_slots!=started*4/epoch_slots {continue}
                         for row in arrivals {
                             if let Some(view)=state.slots.get(&row.slot) {
                                 let commitment=&view["blocks"][row.proposer-1]["commitment"];
@@ -4597,12 +4677,11 @@ async fn member_votes(mut incoming:mpsc::Receiver<acrux_transport::external::Ext
                                 }
                             }
                         }
-                        state.exchange_metrics.as_ref().and_then(std::sync::Weak::upgrade)
-                    };
+                        if let Some(engine)=state.exchange_metrics.as_ref().and_then(std::sync::Weak::upgrade) {engine.include_report(identity,report);}
+                    }
                     if !events.is_empty() {
                         if let Err(error)=observer.submit(0,events,vec![]).await {tracing::error!(%error,"member observations stopped");return}
                     }
-                    if let Some(engine)=engine {engine.include_report(identity,report);}
                 },
                 Err(error)=>input.reject(&format!("Invalid measurement report: {error}")),
             }
@@ -4839,7 +4918,7 @@ fn threshold_transaction(
     json!({"header":header,"state":state,"kind":"fragments","n":n,"t":t,"receivers":window["proposers"],
         "fragments":inclusions.iter().map(|i|json!({"index":i.index,"receiver":i.receiver,"slot":i.slot,"proposer":i.proposer,"includedUs":i.at_us})).collect::<Vec<_>>(),
         "includedCount":inclusions.len(),"readableSlot":slot,"executedSlot":slot,"mergedPosition":position,
-        "result":outcome.map(|r|if r.success{"success"}else{"error"}),"logs":outcome.map(|r|r.logs.clone()).unwrap_or_default(),"failure":outcome.and_then(|r|r.error.clone()),
+        "result":outcome.map(|r|if r.success{"success"}else{"error"}),"logs":outcome.map(|r|r.logs.clone()).unwrap_or_default(),"failure":outcome.and_then(|r|r.error.clone()),"rpcError":outcome.and_then(|r|r.rpc_error.clone()),
         "expiresAfterSlot":inclusions.first().map(|i|i.slot+expiry),"finalization":null})
 }
 
@@ -4900,59 +4979,105 @@ impl NodeRunner {
 impl Network {
     async fn solana_rpc(&mut self, method: &str, params: Value, client: Option<std::net::IpAddr>) -> Result<Value> {
         let arg = |i: usize| params.get(i).cloned().unwrap_or(Value::Null);
-        let slot = self.nodes[0].last_executed.unwrap_or(0);
+        let node = &self.nodes[0];
+        let config = match method {
+            "getSlot" | "getBlockHeight" | "getLatestBlockhash" | "getSupply" | "getEpochInfo" | "getVoteAccounts" => Some(arg(0)),
+            "getBalance" | "getAccountInfo" | "getMultipleAccounts" | "getProgramAccounts" |
+            "getTokenAccountBalance" | "getTokenSupply" | "isBlockhashValid" | "getStakeActivation" |
+            "getSignaturesForAddress" | "getTransaction" => Some(arg(1)),
+            "getTokenAccountsByOwner" => Some(arg(2)),
+            _ => None,
+        };
+        let finalized = match config.as_ref().map(|c| c["commitment"].as_str().unwrap_or("finalized")) {
+            Some("finalized" | "confirmed") => {
+                let published = self.gateway.read().await.finalized_cblock.context("Nothing finalized yet")?;
+                let block = self.finalized_checkpoint_through(published.min(crate::state::durable()))?;
+                ensure!(node.executed_blocks.get(&block.slot) == Some(&block), "Finalized state reference unavailable");
+                Some((block.slot * 4 + 3, node.checkpoints.get(&block.slot).context("Finalized account checkpoint unavailable")?))
+            }
+            None | Some("processed") => None,
+            Some(_) => anyhow::bail!("Unsupported commitment"),
+        };
+        let slot = finalized.map_or(node.last_executed.unwrap_or(0), |(slot, _)| slot);
+        let checkpoint = finalized.map(|(_, state)| state);
+        if let Some(minimum) = config.as_ref().and_then(|c| c["minContextSlot"].as_u64()) {
+            ensure!(slot >= minimum, "Minimum context slot has not been reached");
+        }
         let context = json!({"slot": slot, "apiVersion": "2.2.1"});
         let executor = self.nodes[0].executor.as_ref().unwrap();
         // A mint's decimals, for token amounts in jsonParsed.
-        let decimals = |mint: &str| executor.account(mint).ok().flatten().filter(|a| a.data.len() >= 82).map(|a| a.data[44]);
+        let decimals = |mint: &str| executor.account_at(checkpoint, mint).ok().flatten().and_then(|a| crate::solana::mint_decimals(&a.owner.to_string(), &a.data));
         let encoding = |config: &Value| config["encoding"].as_str().unwrap_or("base64").to_owned();
-        let account_json = |a: &solana_sdk::account::Account, encoding: &str| crate::solana::account_json(a, encoding, decimals);
+        let data_slice = match method {
+            "getMultipleAccounts" | "getProgramAccounts" | "getAccountInfo" | "getTokenAccountsByOwner" => {
+                let options = config.as_ref().context("account options")?;
+                options.get("dataSlice").filter(|slice| !slice.is_null()).map(|slice| -> Result<_> {
+                    ensure!(matches!(encoding(options).as_str(), "base64" | "base58"), "dataSlice requires a supported binary encoding");
+                    let offset = slice["offset"].as_u64().context("dataSlice.offset must be an unsigned integer")?;
+                    let length = slice["length"].as_u64().context("dataSlice.length must be an unsigned integer")?;
+                    Ok((usize::try_from(offset)?, usize::try_from(length)?))
+                }).transpose()?
+            }
+            _ => None,
+        };
+        let account_json = |a: &solana_sdk::account::Account, encoding: &str| crate::solana::account_json(a, encoding, decimals, data_slice);
         Ok(match method {
             "getHealth" => json!("ok"),
             "getVersion" => json!({"solana-core": concat!("acrux-", env!("CARGO_PKG_VERSION")), "feature-set": 0}),
             "getSlot" | "getBlockHeight" => json!(slot),
-            "getEpochInfo" => {
+            "getEpochInfo" | "getEpochSchedule" => {
                 let config = &self.proposers.read().unwrap().config;
                 let slots = if config.stake_from_slot.is_some_and(|from| slot >= from) { config.epoch_slots } else { 432_000 };
-                json!({"absoluteSlot":slot,"blockHeight":slot,"epoch":slot / slots,"slotIndex":slot % slots,"slotsInEpoch":slots})
+                if method == "getEpochSchedule" {
+                    json!({"slotsPerEpoch":slots,"leaderScheduleSlotOffset":slots,"warmup":false,"firstNormalEpoch":0,"firstNormalSlot":0})
+                } else {
+                    json!({"absoluteSlot":slot,"blockHeight":slot,"epoch":slot / slots,"slotIndex":slot % slots,"slotsInEpoch":slots})
+                }
             },
-            "getLatestBlockhash" => json!({"context": context, "value": {"blockhash": executor.latest_blockhash(), "lastValidBlockHeight": slot + crate::execution::BLOCKHASH_AGE_SLOTS - 8}}),
-            "getBalance" => json!({"context": context, "value": executor.balance(arg(0).as_str().context("address")?)?}),
+            "getLatestBlockhash" => { let (hash, last_valid) = executor.rpc_blockhash(checkpoint); json!({"context":context,"value":{"blockhash":hash,"lastValidBlockHeight":last_valid}}) },
+            "getBalance" => json!({"context": context, "value": executor.account_at(checkpoint, arg(0).as_str().context("address")?)?.map_or(0, |a| a.lamports)}),
             "getSupply" => {
-                let total = executor.total_lamports()?;
-                let reserve = executor.native_supply()?.map_or(0, |supply| supply.reserve_lamports);
+                let (total, reserve) = executor.supply_at(checkpoint)?;
                 let circulating = total.checked_sub(reserve).context("Native supply is below its fixed reserve")?;
                 json!({"context": context, "value": {"total": total, "circulating": circulating, "nonCirculating": reserve, "nonCirculatingAccounts": []}})
             }
             "getAccountInfo" => {
                 let encoding = encoding(&arg(1));
-                json!({"context": context, "value": executor.account(arg(0).as_str().context("address")?)?.filter(|a| a.lamports > 0).map(|a| account_json(&a, &encoding))})
+                json!({"context": context, "value": executor.account_at(checkpoint, arg(0).as_str().context("address")?)?.filter(|a| a.lamports > 0).map(|a| account_json(&a, &encoding))})
             }
             "getMultipleAccounts" => {
                 let encoding = encoding(&arg(1));
                 let keys = arg(0).as_array().context("addresses")?.iter().map(|k| k.as_str().context("address").map(str::to_owned)).collect::<Result<Vec<_>>>()?;
-                let values = keys.iter().map(|k| Ok(executor.account(k)?.filter(|a| a.lamports > 0).map(|a| account_json(&a, &encoding)))).collect::<Result<Vec<_>>>()?;
+                let values = keys.iter().map(|k| Ok(executor.account_at(checkpoint, k)?.filter(|a| a.lamports > 0).map(|a| account_json(&a, &encoding)))).collect::<Result<Vec<_>>>()?;
                 json!({"context": context, "value": values})
             }
             "getProgramAccounts" => {
                 let encoding = encoding(&arg(1));
-                json!(executor.accounts_owned_by(arg(0).as_str().context("program")?)?.into_iter().filter(|(_, a)| a.lamports > 0).map(|(k, a)| json!({"pubkey": k, "account": account_json(&a, &encoding)})).collect::<Vec<_>>())
+                let program = arg(0);
+                let program = program.as_str().context("program")?;
+                let filters = crate::solana::AccountFilter::parse(&arg(1)["filters"])?;
+                let values = json!(executor.accounts_owned_at(checkpoint, program)?.into_iter()
+                    .filter(|(_, a)| a.lamports > 0 && filters.iter().all(|filter| filter.matches(program, &a.data)))
+                    .map(|(k, a)| json!({"pubkey": k, "account": account_json(&a, &encoding)})).collect::<Vec<_>>());
+                if arg(1)["withContext"] == true { json!({"context": context, "value": values}) } else { values }
             }
             // A wallet's token list: the owner's accounts under SPL Token or Token-2022, by mint or program.
             "getTokenAccountsByOwner" => {
                 let owner = <solana_sdk::pubkey::Pubkey as std::str::FromStr>::from_str(arg(0).as_str().context("owner")?)?;
                 let filter = arg(1);
                 let encoding = encoding(&arg(2));
+                ensure!(filter.as_object().is_some_and(|f| f.len() == 1) && (filter["mint"].is_string() || filter["programId"].is_string()), "Invalid params: expected one mint or token program");
                 let mint = filter["mint"].as_str().map(<solana_sdk::pubkey::Pubkey as std::str::FromStr>::from_str).transpose()?;
                 let programs = match filter["programId"].as_str() {
-                    Some(program) => vec![program.to_owned()],
+                    Some(program @ (crate::solana::TOKEN | crate::solana::TOKEN_2022)) => vec![program.to_owned()],
+                    Some(_) => anyhow::bail!("Invalid params: unsupported token program"),
                     None => vec![crate::solana::TOKEN.to_owned(), crate::solana::TOKEN_2022.to_owned()],
                 };
                 let mut accounts = vec![];
                 for program in programs {
-                    for (key, account) in executor.accounts_owned_by(&program)? {
+                    for (key, account) in executor.accounts_owned_at(checkpoint, &program)? {
                         let data = &account.data;
-                        if data.len() >= 165 && data[108] != 0 && data[32..64] == owner.to_bytes() && mint.is_none_or(|m| data[0..32] == m.to_bytes()) {
+                        if account.lamports > 0 && crate::solana::is_token_account(&program, data) && data[32..64] == owner.to_bytes() && mint.is_none_or(|m| data[0..32] == m.to_bytes()) {
                             accounts.push(json!({"pubkey": key, "account": account_json(&account, &encoding)}));
                         }
                     }
@@ -4960,16 +5085,16 @@ impl Network {
                 json!({"context": context, "value": accounts})
             }
             "getTokenAccountBalance" => {
-                let account = executor.account(arg(0).as_str().context("account")?)?.context("Invalid param: could not find account")?;
-                anyhow::ensure!(account.data.len() >= 165, "Invalid param: not a Token account");
+                let account = executor.account_at(checkpoint, arg(0).as_str().context("account")?)?.context("Invalid param: could not find account")?;
+                anyhow::ensure!(crate::solana::is_token_account(&account.owner.to_string(), &account.data), "Invalid param: not a Token account");
                 let mint = bs58::encode(&account.data[0..32]).into_string();
                 let d = decimals(&mint).context("Invalid param: mint could not be read")?;
                 json!({"context": context, "value": crate::solana::token_amount(u64::from_le_bytes(account.data[64..72].try_into()?), d)})
             }
             "getTokenSupply" => {
-                let mint = executor.account(arg(0).as_str().context("mint")?)?.context("Invalid param: could not find mint")?;
-                anyhow::ensure!(mint.data.len() >= 82, "Invalid param: not a mint");
-                json!({"context": context, "value": crate::solana::token_amount(u64::from_le_bytes(mint.data[36..44].try_into()?), mint.data[44])})
+                let mint = executor.account_at(checkpoint, arg(0).as_str().context("mint")?)?.context("Invalid param: could not find mint")?;
+                let decimals = crate::solana::mint_decimals(&mint.owner.to_string(), &mint.data).context("Invalid param: not a mint")?;
+                json!({"context": context, "value": crate::solana::token_amount(u64::from_le_bytes(mint.data[36..44].try_into()?), decimals)})
             }
             "getMinimumBalanceForRentExemption" => json!(executor.rent_exempt_minimum(arg(0).as_u64().context("data length")? as usize)),
             "getSignaturesForAddress" => {
@@ -4977,47 +5102,66 @@ impl Network {
                 let address = address.as_str();
                 let config = arg(1);
                 let limit = config["limit"].as_u64().unwrap_or(1_000).min(1_000) as usize;
-                // A transaction the gateway no longer holds in memory was finalized long ago.
                 let gateway = self.gateway.read().await;
-                let finalized = |id: &str| gateway.transactions.get(id).map_or(true, |tx| tx["state"] == "finalized" || !tx["finalization"].is_null());
+                let durable_slot = gateway.finalized_cblock.map(|cblock| cblock.min(crate::state::durable()) * 4 + 3);
                 let (before, until) = (config["before"].as_str(), config["until"].as_str());
                 let entry = |signature: &str, executed: &crate::solana::Executed, finalized: bool| json!({
                     "signature": signature,
                     "slot": executed.slot,
-                    "err": executed.err.as_ref().map(|_| crate::solana::FAILED.clone()),
+                    "err": executed.rpc_error(),
                     "memo": null,
                     "blockTime": executed.time,
                     "confirmationStatus": if finalized { "finalized" } else { "processed" },
                 });
-                let held = self.solana.signatures_for(address, limit, before, until);
-                let mut out = held.iter().map(|(signature, executed)| entry(signature, executed, finalized(&executed.id))).collect::<Vec<_>>();
-                // Older than what the gateway holds: the kept transactions.
-                let until_held = until.is_some_and(|u| self.solana.get(u).is_some());
-                if let (Some(kept), true) = (&self.kept, out.len() < limit && !until_held) {
-                    let older_than = match held.last() {
-                        Some((_, executed)) => Some(executed.slot),
-                        None => match before {
-                            Some(before) => match self.solana.get(before) {
-                                Some(executed) => Some(executed.slot),
-                                None => kept.get(before)?.map(|k| k.executed.slot),
-                            },
-                            None => None,
-                        },
+                let cursor_slot = |sig: Option<&str>| -> Result<Option<u64>> {
+                    let Some(sig) = sig else { return Ok(None) };
+                    if let Some(tx) = self.solana.get(sig) { return Ok(Some(tx.slot)); }
+                    match &self.kept {
+                        Some(kept) => Ok(kept.get(sig)?.map(|tx| tx.executed.slot)),
+                        None => Ok(None),
+                    }
+                };
+                let before_key = cursor_slot(before)?.zip(before);
+                if before.is_some() && before_key.is_none() { return Ok(json!([])); }
+                // The empty signature sorts before every real signature in the selected slot.
+                let before_key = match before_key {
+                    Some((cursor_slot, _)) if cursor_slot <= slot => before_key,
+                    _ => Some((slot, "")),
+                };
+                let until_key = cursor_slot(until)?.zip(until);
+                let mut rows = BTreeMap::new();
+                for (sig, tx) in self.solana.signatures_for(address, 1_000, before_key, until_key) {
+                    let is_final = durable_slot.is_some_and(|head| tx.slot <= head) && match gateway.transactions.get(&tx.id) {
+                        Some(record) => crate::solana::record_finalized(record),
+                        None => self.store.get(&format!("transaction/{}", tx.id))?.as_ref().is_some_and(crate::solana::record_finalized),
                     };
-                    let seen = held.iter().map(|(s, _)| *s).collect::<BTreeSet<_>>();
-                    for (signature, k) in kept.signatures_for(address, older_than, &|s| seen.contains(s), until, limit - out.len())? {
-                        out.push(entry(&signature, &k.executed, true));
+                    if checkpoint.is_none() || is_final {
+                        rows.insert((std::cmp::Reverse(tx.slot), sig.to_owned()), entry(sig, tx, is_final));
+                        if rows.len() >= limit { break }
                     }
                 }
+                if let Some(kept) = &self.kept {
+                    for (sig, tx) in kept.signatures_for(address, before_key, until_key, limit)? {
+                        let is_final = durable_slot.is_some_and(|head| tx.executed.slot <= head);
+                        if checkpoint.is_none() || is_final {
+                            rows.insert((std::cmp::Reverse(tx.executed.slot), sig.clone()), entry(&sig, &tx.executed, is_final));
+                        }
+                    }
+                }
+                let out: Vec<_> = rows.into_values().take(limit).collect();
                 json!(out)
             }
             "getVoteAccounts" => {
                 if self.proposers.read().unwrap().config.admission_from_slot.is_some_and(|from|slot>=from) {
                     let epoch=slot/self.proposers.read().unwrap().config.epoch_slots;
                     let members=self.voting_set(slot/4)?.0;
-                    let current=executor.validator_stake_weights(epoch)?.into_iter().filter_map(|(identity,stake)| {
+                    let weights = match checkpoint {
+                        Some(state) => executor.validator_stake_weights_at(state, epoch)?,
+                        None => executor.validator_stake_weights(epoch)?,
+                    };
+                    let current=weights.into_iter().filter_map(|(identity,stake)| {
                         let vote=crate::execution::validator_vote_address(&identity);
-                        let account=executor.account(&vote.to_string()).ok().flatten()?;
+                        let account=executor.account_at(checkpoint,&vote.to_string()).ok().flatten()?;
                         let state=solana_sdk::vote::state::VoteState::deserialize(&account.data).ok()?;
                         Some(json!({"nodePubkey":identity.to_string(),"votePubkey":vote.to_string(),"activatedStake":stake,"epochVoteAccount":members.contains(&identity.to_string()),"commission":state.commission,"lastVote":state.votes.back().map_or(0,|vote|vote.slot()),"rootSlot":state.root_slot.unwrap_or(0)}))
                     }).collect::<Vec<_>>();
@@ -5025,13 +5169,13 @@ impl Network {
                 }
                 let schedules = self.proposers.read().unwrap();
                 let active = schedules.config.stake_from_slot.is_some_and(|from| slot >= from);
-                let weights = if active { executor.stake_weights(slot / schedules.config.epoch_slots)? } else { self.stakes.clone() };
+                let weights = if active { executor.stake_weights_at(checkpoint, slot / schedules.config.epoch_slots)? } else { self.stakes.clone() };
                 let current = self.identities.iter().zip(weights).map(|(identity, stake)| {
                     if !active {
                         return Ok::<_, anyhow::Error>(json!({"nodePubkey":identity,"votePubkey":identity,"activatedStake":stake,"epochVoteAccount":true,"commission":0,"lastVote":slot,"rootSlot":slot}));
                     }
                     let vote = crate::execution::genesis_vote_address(&identity.parse()?);
-                    let account = executor.account(&vote.to_string())?.context("Genesis vote account is missing")?;
+                    let account = executor.account_at(checkpoint,&vote.to_string())?.context("Genesis vote account is missing")?;
                     ensure!(account.owner == solana_sdk::vote::program::id() && !account.executable, "Invalid genesis vote account");
                     let state = solana_sdk::vote::state::VoteState::deserialize(&account.data)?;
                     ensure!(state.node_pubkey.to_string() == *identity, "Genesis vote account names another validator");
@@ -5043,7 +5187,7 @@ impl Network {
             "getStakeMinimumDelegation" => json!({"context":context,"value":executor.get_stake_minimum_delegation()?.context("The Stake program is not active")?}),
             "getStakeActivation" => {
                 use solana_sdk::stake::state::StakeStateV2;
-                let account = executor.account(arg(0).as_str().context("stake account")?)?.context("Stake account not found")?;
+                let account = executor.account_at(checkpoint,arg(0).as_str().context("stake account")?)?.context("Stake account not found")?;
                 ensure!(account.owner == solana_sdk::stake::program::id() && !account.executable && account.data.len() == StakeStateV2::size_of(), "Invalid Stake account");
                 let schedules = self.proposers.read().unwrap();
                 let config = arg(1);
@@ -5111,7 +5255,7 @@ impl Network {
                 anyhow::ensure!(asked <= slot, "Slot {asked} has not executed yet");
                 json!(crate::solana::now() - ((slot - asked) / 20) as i64)
             }
-            "isBlockhashValid" => json!({"context": context, "value": executor.blockhash_known(arg(0).as_str().unwrap_or(""))}),
+            "isBlockhashValid" => json!({"context": context, "value": executor.blockhash_known_at(checkpoint, arg(0).as_str().unwrap_or(""))}),
             // Every slot's merge orders by priority fee, but none is required to land: the floor is 0.
             "getRecentPrioritizationFees" => json!([{"slot": slot, "prioritizationFee": 0}]),
             "getFeeForMessage" => {
@@ -5145,64 +5289,66 @@ impl Network {
                 let signature = signature.as_str();
                 let config = arg(1);
                 let encoding = config.as_str().or(config["encoding"].as_str()).unwrap_or("json");
-                // A read: `confirmed` and `processed` return it once executed, `finalized` (the default)
-                // once its cblock is.
-                let confirmed = config["commitment"] == json!("confirmed") || config["commitment"] == json!("processed");
                 match self.solana.get(signature) {
                     Some(executed) => {
-                        let state = match self.gateway.read().await.transactions.get(&executed.id) {
-                            Some(tx) => tx["state"].as_str().map(str::to_owned),
-                            None => self.store.get(&format!("transaction/{}", executed.id))?.and_then(|tx: Value| tx["state"].as_str().map(str::to_owned)),
+                        if executed.slot > slot { return Ok(Value::Null); }
+                        if checkpoint.is_none() { return Ok(crate::solana::transaction_json(executed, encoding)); }
+                        let is_final = match self.gateway.read().await.transactions.get(&executed.id) {
+                            Some(tx) => crate::solana::record_finalized(tx),
+                            None => self.store.get(&format!("transaction/{}", executed.id))?.as_ref().is_some_and(crate::solana::record_finalized),
                         };
-                        if confirmed || state.as_deref() == Some("finalized") {
+                        if is_final {
                             crate::solana::transaction_json(executed, encoding)
                         } else {
                             Value::Null
                         }
                     }
                     None => match &self.kept {
-                        Some(kept) => kept.get(signature)?.map_or(Value::Null, |k| crate::solana::transaction_json(&k.executed, encoding)),
+                        Some(kept) => kept.get(signature)?.filter(|k| k.executed.slot <= slot).map_or(Value::Null, |k| crate::solana::transaction_json(&k.executed, encoding)),
                         None => Value::Null,
                     },
                 }
             }
             "getSignatureStatuses" => {
                 let mut statuses = vec![];
+                let durable_slot = self.gateway.read().await.finalized_cblock.map(|head| head.min(crate::state::durable()) * 4 + 3);
                 for signature in arg(0).as_array().context("signatures")? {
                     let id = signature.as_str().and_then(|s| self.signature_ids.get(s)).cloned();
                     // A record the gateway no longer holds in memory was finalized and moved to the store.
-                    let (record, stored) = match id {
+                    let record = match id {
                         Some(id) => match self.gateway.read().await.transactions.get(&id).cloned() {
-                            Some(tx) => (Some(tx), false),
-                            None => (self.store.get(&format!("transaction/{id}"))?, true),
+                            Some(tx) => Some(tx),
+                            None => self.store.get(&format!("transaction/{id}"))?,
                         },
-                        None => (None, false),
+                        None => None,
                     };
                     if record.is_none() {
                         if let (Some(kept), Some(signature)) = (&self.kept, signature.as_str()) {
                             if let Some(entry) = kept.get(signature)? {
                                 let failed = entry.executed.err.is_some();
+                                let is_final = durable_slot.is_some_and(|head| entry.executed.slot <= head);
                                 statuses.push(json!({
                                     "slot": entry.executed.slot,
-                                    "confirmations": null,
-                                    "err": if failed { crate::solana::FAILED.clone() } else { Value::Null },
-                                    "status": if failed { json!({"Err": *crate::solana::FAILED}) } else { json!({"Ok": null}) },
-                                    "confirmationStatus": "finalized",
+                                    "confirmations": if is_final { Value::Null } else { json!(0) },
+                                    "err": entry.executed.rpc_error(),
+                                    "status": if failed { json!({"Err": entry.executed.rpc_error()}) } else { json!({"Ok": null}) },
+                                    "confirmationStatus": if is_final { "finalized" } else { "processed" },
                                 }));
                                 continue;
                             }
                         }
                     }
                     // A failed transaction is final once its cblock is, and then stored with its finalization.
-                    let is_final = |tx: &Value| tx["state"] == "finalized" || (tx["state"] == "failed" && (stored || !tx["finalization"].is_null()));
+                    let is_final = |tx: &Value| crate::solana::record_finalized(tx) &&
+                        tx["executedSlot"].as_u64().zip(durable_slot).is_some_and(|(slot, head)| slot <= head);
                     statuses.push(match record.as_ref().and_then(|tx| tx["state"].as_str()) {
                         Some("executed" | "finalized" | "failed") => {
                             let state = if is_final(record.as_ref().unwrap()) { "finalized" } else { "executed" };
                             json!({
                             "slot": record.as_ref().unwrap()["executedSlot"],
                             "confirmations": if state == "finalized" { Value::Null } else { json!(0) },
-                            "err": if record.as_ref().unwrap()["result"] == "success" { Value::Null } else { crate::solana::FAILED.clone() },
-                            "status": if record.as_ref().unwrap()["result"] == "success" { json!({"Ok": null}) } else { json!({"Err": *crate::solana::FAILED}) },
+                            "err": crate::solana::record_error(record.as_ref().unwrap()),
+                            "status": if record.as_ref().unwrap()["result"] == "success" { json!({"Ok": null}) } else { json!({"Err": crate::solana::record_error(record.as_ref().unwrap())}) },
                             // `confirmed` on Solana means a supermajority voted and it will not roll back; an executed
                             // transaction here can still go with a skipped cblock, so it is `processed` until finalized.
                             "confirmationStatus": if state == "finalized" { "finalized" } else { "processed" },

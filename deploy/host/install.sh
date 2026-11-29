@@ -23,4 +23,4 @@ ufw allow "${ACRUX_PEER_PORT:-4940}/udp"
 ufw --force enable
 
 install -m 0700 -d /etc/acrux
-echo "Docker $(docker --version), firewall on. Put genesis.json and acrux.env in /etc/acrux (deploy/README.md)."
+echo "Docker $(docker --version), firewall on. Put genesis.json and acrux.env in /etc/acrux (DEPLOY.md)."

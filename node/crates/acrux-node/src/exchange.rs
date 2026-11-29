@@ -98,7 +98,8 @@ pub struct ExchangeEngine {
     agreement: Mutex<BTreeMap<(usize,u64),crate::agreement::Round>>,
     lanes: Mutex<BTreeMap<(usize,u64),crate::lanes::Round>>,
     spreads: Mutex<SpreadMeasurements>,
-    omitted: Mutex<Vec<serde_json::Value>>,
+    /// The newest omitted commitments, for the Fault Lab's evidence and report.
+    omitted: Mutex<std::collections::VecDeque<serde_json::Value>>,
     commit_times: Mutex<BTreeMap<u64, Instant>>,
     sent_at: Mutex<BTreeMap<(usize, u64), Instant>>,
     profile: Arc<Profiling>,
@@ -130,7 +131,7 @@ impl ExchangeEngine {
             agreement: Mutex::new(BTreeMap::new()),
             lanes: Mutex::new(BTreeMap::new()),
             spreads: Mutex::new(SpreadMeasurements::default()),
-            omitted: Mutex::new(Vec::new()),
+            omitted: Mutex::new(std::collections::VecDeque::new()),
             commit_times: Mutex::new(BTreeMap::new()),
             sent_at: Mutex::new(BTreeMap::new()),
             profile,
@@ -157,7 +158,7 @@ impl ExchangeEngine {
             agreement: Mutex::new(BTreeMap::new()),
             lanes: Mutex::new(BTreeMap::new()),
             spreads: Mutex::new(SpreadMeasurements::default()),
-            omitted: Mutex::new(Vec::new()),
+            omitted: Mutex::new(std::collections::VecDeque::new()),
             commit_times: Mutex::new(BTreeMap::new()),
             sent_at: Mutex::new(BTreeMap::new()),
             profile,
@@ -340,7 +341,9 @@ impl ExchangeEngine {
                 (pi, omitted)
             };
             if let Some(omitted) = omitted {
-                this.omitted.lock().unwrap().push(omitted);
+                let mut kept = this.omitted.lock().unwrap();
+                kept.push_back(omitted);
+                if kept.len() > 4096 { kept.pop_front(); }
             }
             let attestation = Attestation {
                 slot,
@@ -377,6 +380,14 @@ impl ExchangeEngine {
         (spreads.values.get(from..).unwrap_or_default().to_vec(), spreads.values.len())
     }
 
+    /// Drops one validator's per-slot exchange state below `below` (a slot), once its consensus
+    /// state there is pruned: received commitments, lab agreement rows and lane attestations.
+    pub fn prune(&self, owner: usize, below: u64) {
+        self.slots.lock().unwrap().retain(|(id, slot), _| *id != owner || *slot >= below);
+        self.agreement.lock().unwrap().retain(|(id, slot), _| *id != owner || *slot >= below);
+        self.lanes.lock().unwrap().retain(|(id, slot), _| *id != owner || *slot >= below);
+    }
+
     /// Drops commitment times below `below`; the facts have already read them.
     pub fn prune_commit_times(&self, below: u64) {
         let mut times = self.commit_times.lock().unwrap();
@@ -393,7 +404,7 @@ impl ExchangeEngine {
     }
 
     pub fn omitted_commitments(&self) -> Vec<serde_json::Value> {
-        self.omitted.lock().unwrap().clone()
+        self.omitted.lock().unwrap().iter().cloned().collect()
     }
 
     pub fn average_spread(&self) -> u64 {

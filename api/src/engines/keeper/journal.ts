@@ -26,7 +26,7 @@ export interface KeeperTxStore {
   get(key: string): Promise<KeeperTxRow | null>
   /** Inserts the row, or replaces an 'expired' row whose signature is `replacing`. false if another writer won. */
   put(row: KeeperTxRow, replacing?: string): Promise<boolean>
-  update(key: string, patch: Partial<KeeperTxRow>): Promise<void>
+  update(key: string, patch: Partial<KeeperTxRow>, signedSignature?: string): Promise<void>
   /** rows still 'signed', oldest first */
   pending(): Promise<KeeperTxRow[]>
 }
@@ -37,6 +37,7 @@ export type JournalOptions = {
   signer: Keypair
   /** Latest confirmed dependency; its account state must be visible during the build. */
   minContextSlot?: () => number
+  commitment?: 'confirmed' | 'finalized'
   lookupTables?: () => Promise<AddressLookupTableAccount[]>
   microLamports?: () => Promise<bigint>
   /** extra instructions every keeper transaction carries (a Sender tip) */
@@ -80,14 +81,15 @@ export function createJournal(options: JournalOptions) {
     let nextSend = 0
     while (Date.now() < deadline) {
       const status = (await connection.getSignatureStatuses([row.signature], { searchTransactionHistory: true })).value[0]
-      if (status?.err && (status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized')) {
-        const tx = await connection.getTransaction(row.signature, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 }).catch(() => null)
+      const settled = status?.confirmationStatus === 'finalized' || (options.commitment !== 'finalized' && status?.confirmationStatus === 'confirmed')
+      if (status?.err && status.confirmationStatus === 'finalized') {
+        const tx = await connection.getTransaction(row.signature, { commitment: 'finalized', maxSupportedTransactionVersion: 0 }).catch(() => null)
         const failure = failureFromLogs('confirm', tx?.meta?.logMessages, options.registry)
-        await store.update(key, { state: 'failed', error: failure.program?.name ?? failure.message })
+        await store.update(key, { state: 'failed', error: failure.program?.name ?? failure.message }, row.signature)
         throw failure
       }
-      if (status?.confirmationStatus === 'confirmed' || status?.confirmationStatus === 'finalized') {
-        await store.update(key, { state: 'confirmed' })
+      if (settled && !status?.err) {
+        await store.update(key, { state: 'confirmed' }, row.signature)
         return 'confirmed'
       }
       if (!status) {
@@ -96,7 +98,7 @@ export function createJournal(options: JournalOptions) {
           if ((await blockhashExpired(connection, row)) === true) {
             const again = (await connection.getSignatureStatuses([row.signature], { searchTransactionHistory: true })).value[0]
             if (!again) {
-              await store.update(key, { state: 'expired' })
+              await store.update(key, { state: 'expired' }, row.signature)
               throw new Error(`Keeper transaction ${key} expired; the next cycle rebuilds it.`)
             }
           }

@@ -15,6 +15,7 @@
 //! out of the vault once that cblock is certified, once per withdrawal.
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::{hash::hashv, sysvar::instructions as ix_sysvar};
+use anchor_spl::associated_token::get_associated_token_address_with_program_id;
 use anchor_spl::token_interface::{burn as token_burn, transfer_checked, Burn, Mint, TokenAccount, TokenInterface, TransferChecked};
 
 declare_id!("EDm6HxGArNEgGfWRZwvj42f4euc9oPQWVUwUbkK3PEe5");
@@ -91,8 +92,7 @@ pub mod acrux_bridge {
     /// Seeds the light client: Acrux's validators and stakes for `epoch`, in Acrux's validator order.
     pub fn init_validator_set(ctx: Context<InitValidatorSet>, epoch: u64, validators: Vec<Validator>) -> Result<()> {
         require!(!ctx.accounts.bridge.seeded && epoch == ctx.accounts.bridge.first_epoch, BridgeError::AlreadySeeded);
-        require!(!validators.is_empty() && validators.len() <= MAX_VALIDATORS, BridgeError::BadSet);
-        let total = validators.iter().map(|v| v.stake).sum();
+        let total = validated_stake(&validators)?;
         ctx.accounts.set.set_inner(ValidatorSet { epoch, total, validators, payer: ctx.accounts.authority.key() });
         ctx.accounts.bridge.seeded = true;
         Ok(())
@@ -113,6 +113,7 @@ pub mod acrux_bridge {
     /// of the cblock's epoch voting Notar or Finalize on its slot and hash.
     pub fn attest_cblock(ctx: Context<AttestCblock>) -> Result<()> {
         let set = &ctx.accounts.set;
+        require!(validated_stake(&set.validators)? == set.total, BridgeError::BadSet);
         let cblock = &mut ctx.accounts.cblock;
         let sysvar = &ctx.accounts.instructions;
         let current = ix_sysvar::load_current_index_checked(sysvar)? as usize;
@@ -248,6 +249,39 @@ pub mod acrux_bridge {
         Ok(())
     }
 
+    /// On Solana: returns a skipped deposit to its depositor's associated token account. Acrux's
+    /// certified outbox names the sequence; the existing Solana record fixes who and what is paid.
+    pub fn refund(ctx: Context<Refund>, sequence: u64, proof: Vec<ProofNode>) -> Result<()> {
+        require!(ctx.accounts.cblock.certified, BridgeError::NotCertified);
+        let index = (sequence % REFUNDS_PER_BUCKET) as usize;
+        let mask = 1u8 << (index % 8);
+        require!(ctx.accounts.refunded.bits[index / 8] & mask == 0, BridgeError::AlreadyRefunded);
+        // bincode OutboxEntry::Refund: variant (u32 3), deposit sequence.
+        let mut entry = Vec::with_capacity(12);
+        entry.extend_from_slice(&3u32.to_le_bytes());
+        entry.extend_from_slice(&sequence.to_le_bytes());
+        require!(merkle_root(&entry, &proof) == ctx.accounts.cblock.outbox_root, BridgeError::BadProof);
+        let mint = ctx.accounts.mint.key();
+        let bump = ctx.bumps.vault;
+        transfer_checked(
+            CpiContext::new_with_signer(
+                ctx.accounts.token_program.to_account_info(),
+                TransferChecked {
+                    from: ctx.accounts.vault.to_account_info(),
+                    mint: ctx.accounts.mint.to_account_info(),
+                    to: ctx.accounts.destination.to_account_info(),
+                    authority: ctx.accounts.vault.to_account_info(),
+                },
+                &[&[b"vault", mint.as_ref(), &[bump]]],
+            ),
+            ctx.accounts.record.amount,
+            ctx.accounts.mint.decimals,
+        )?;
+        ctx.accounts.refunded.bucket = sequence / REFUNDS_PER_BUCKET;
+        ctx.accounts.refunded.bits[index / 8] |= mask;
+        Ok(())
+    }
+
     /// On Solana: burns an epoch's native base-fee burn from its configured mint's vault.
     /// The epoch's last cblock commits the amount in Solana mint base units, paid once per epoch.
     pub fn burn(ctx: Context<BurnFees>, epoch: u64, amount: u64, proof: Vec<ProofNode>) -> Result<()> {
@@ -288,8 +322,8 @@ pub mod acrux_bridge {
     /// before carries in its outbox, proven against the outbox root.
     pub fn hand_off(ctx: Context<HandOff>, epoch: u64, validators: Vec<Validator>, proof: Vec<ProofNode>) -> Result<()> {
         let cblock = &ctx.accounts.cblock;
-        require!(cblock.certified && cblock.epoch + 1 == epoch, BridgeError::NotCertified);
-        require!(!validators.is_empty() && validators.len() <= MAX_VALIDATORS, BridgeError::BadSet);
+        require!(cblock.certified && cblock.epoch.checked_add(1) == Some(epoch), BridgeError::NotCertified);
+        let total = validated_stake(&validators)?;
         // bincode OutboxEntry::ValidatorSet: variant (u32 0), epoch, then the (key, stake) list.
         let mut entry = Vec::with_capacity(20 + validators.len() * 40);
         entry.extend_from_slice(&0u32.to_le_bytes());
@@ -300,7 +334,7 @@ pub mod acrux_bridge {
             entry.extend_from_slice(&v.stake.to_le_bytes());
         }
         require!(merkle_root(&entry, &proof) == cblock.outbox_root, BridgeError::BadProof);
-        let total = validators.iter().map(|v| v.stake).sum();
+
         ctx.accounts.next.set_inner(ValidatorSet { epoch, total, validators, payer: ctx.accounts.payer.key() });
         Ok(())
     }
@@ -320,7 +354,18 @@ pub mod acrux_bridge {
 }
 
 pub const MAX_VALIDATORS: usize = 32;
+
+fn validated_stake(validators: &[Validator]) -> Result<u64> {
+    require!(!validators.is_empty() && validators.len() <= MAX_VALIDATORS, BridgeError::BadSet);
+    let mut total = 0u64;
+    for (index, validator) in validators.iter().enumerate() {
+        require!(validator.stake > 0 && !validators[..index].iter().any(|earlier| earlier.key == validator.key), BridgeError::BadSet);
+        total = total.checked_add(validator.stake).ok_or(BridgeError::BadSet)?;
+    }
+    Ok(total)
+}
 pub const RELEASES_PER_BUCKET: u64 = 8192;
+pub const REFUNDS_PER_BUCKET: u64 = 8192;
 pub const BURNS_PER_BUCKET: u64 = 8192;
 const VOTE_NOTAR: u32 = 0;
 const VOTE_FINALIZE: u32 = 4;
@@ -470,6 +515,15 @@ pub struct Withdrawal {
 pub struct Released {
     pub bucket: u64,
     /// Low bit first within each byte; a bit is set only after the payout succeeds.
+    pub bits: [u8; 1024],
+}
+
+/// On Solana: replay guards for 8,192 deposit refunds, at `["refunded", sequence / 8192]`.
+#[account]
+#[derive(InitSpace)]
+pub struct Refunded {
+    pub bucket: u64,
+    /// Low bit first within each byte; a bit is set only after the refund succeeds.
     pub bits: [u8; 1024],
 }
 
@@ -702,6 +756,33 @@ pub struct Release<'info> {
 }
 
 #[derive(Accounts)]
+#[instruction(sequence: u64)]
+pub struct Refund<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(seeds = [b"cblock", cblock.hash.as_ref()], bump)]
+    pub cblock: Account<'info, Cblock>,
+    #[account(seeds = [b"deposit", sequence.to_le_bytes().as_ref()], bump = record.bump, has_one = mint)]
+    pub record: Account<'info, DepositRecord>,
+    #[account(mint::token_program = token_program)]
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(mut, seeds = [b"vault", mint.key().as_ref()], bump, token::mint = mint, token::authority = vault, token::token_program = token_program)]
+    pub vault: InterfaceAccount<'info, TokenAccount>,
+    #[account(
+        mut,
+        token::mint = mint,
+        token::authority = record.depositor,
+        token::token_program = token_program,
+        address = get_associated_token_address_with_program_id(&record.depositor, &mint.key(), &token_program.key()) @ BridgeError::BadRefundDestination,
+    )]
+    pub destination: InterfaceAccount<'info, TokenAccount>,
+    #[account(init_if_needed, payer = payer, space = 8 + Refunded::INIT_SPACE, seeds = [b"refunded", (sequence / REFUNDS_PER_BUCKET).to_le_bytes().as_ref()], bump)]
+    pub refunded: Box<Account<'info, Refunded>>,
+    pub token_program: Interface<'info, TokenInterface>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 #[instruction(epoch: u64)]
 pub struct BurnFees<'info> {
     #[account(mut)]
@@ -794,4 +875,8 @@ pub enum BridgeError {
     BadFeeBurnEpoch,
     #[msg("Fee burns use the immutable configured native mint.")]
     WrongFeeBurnMint,
+    #[msg("This deposit has already been refunded.")]
+    AlreadyRefunded,
+    #[msg("A refund goes to the depositor's associated token account.")]
+    BadRefundDestination,
 }

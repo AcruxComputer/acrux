@@ -224,48 +224,117 @@ pub(crate) struct RpcRequest {
     pub method:String,pub params:Value,pub client:std::net::IpAddr,
     pub reply:tokio::sync::oneshot::Sender<Result<Value,String>>,
 }
-/// Only this optional listener is started by `node propose --rpc-port`.
-pub(crate) async fn bind_rpc(port:u16)->Result<(mpsc::Receiver<RpcRequest>,JoinHandle<Result<()>>)> {
+pub(crate) struct MemberRpcListener {
+    route: tokio::sync::watch::Sender<Option<mpsc::Sender<RpcRequest>>>,
+    task: JoinHandle<Result<()>>,
+    #[cfg(test)]
+    port: u16,
+}
+impl MemberRpcListener {
+    pub(crate) fn attach(&self) -> mpsc::Receiver<RpcRequest> {
+        let (sender, receiver) = mpsc::channel(128);
+        self.route.send_replace(Some(sender));
+        receiver
+    }
+}
+impl Drop for MemberRpcListener {
+    fn drop(&mut self) { self.task.abort(); }
+}
+
+/// The HTTP endpoint survives hub reconnects. Each verified session gets its own request queue.
+pub(crate) async fn bind_rpc(port:u16)->Result<MemberRpcListener> {
     use axum::{extract::{ConnectInfo,DefaultBodyLimit,State},routing::post,Json,Router};
     use std::net::{IpAddr,SocketAddr};
-    async fn rpc(State(sender):State<mpsc::Sender<RpcRequest>>,ConnectInfo(peer):ConnectInfo<SocketAddr>,Json(body):Json<Value>)->Json<Value> {
+    async fn rpc(State(route):State<tokio::sync::watch::Receiver<Option<mpsc::Sender<RpcRequest>>>>,ConnectInfo(peer):ConnectInfo<SocketAddr>,Json(body):Json<Value>)->Json<Value> {
         let id=body.get("id").cloned().unwrap_or(Value::Null);
-        let failure=|message:&str|Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message}}));
+        const DISCONNECTED: &str = "Member is reconnecting to its hub";
+        let failure=|message:&str|Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":match message {
+            "Minimum context slot has not been reached" => -32016,
+            DISCONNECTED => -32005,
+            _ => -32000,
+        },"message":message}}));
         let Some(method)=body["method"].as_str() else {return failure("A JSON-RPC method is required")};
         let submit=matches!(method,"sendTransaction"|"submitTransaction"|"sendPlainTransaction"|"submitFragment");
         let limits=crate::limits::limits();
         if !(if submit {limits.submit(peer.ip())} else {limits.read(peer.ip())}) {return failure("RATE_LIMITED: slow down")}
         let (reply,response)=tokio::sync::oneshot::channel();
-        if sender.try_send(RpcRequest{method:method.into(),params:body.get("params").cloned().unwrap_or_else(||json!({})),client:peer.ip(),reply}).is_err(){return failure("Member RPC capacity exceeded")}
+        let Some(sender) = route.borrow().clone() else { return failure(DISCONNECTED) };
+        match sender.try_send(RpcRequest{method:method.into(),params:body.get("params").cloned().unwrap_or_else(||json!({})),client:peer.ip(),reply}) {
+            Ok(()) => {},
+            Err(mpsc::error::TrySendError::Full(_)) => return failure("Member RPC capacity exceeded"),
+            Err(mpsc::error::TrySendError::Closed(_)) => return failure(DISCONNECTED),
+        }
         match tokio::time::timeout(Duration::from_secs(10),response).await {
             Ok(Ok(Ok(result)))=>Json(json!({"jsonrpc":"2.0","id":id,"result":result})),
             Ok(Ok(Err(error)))=>failure(&error),
-            _=>failure("Member RPC deadline exceeded"),
+            Ok(Err(_))=>failure("Member session ended before returning a response"),
+            Err(_)=>failure("Member RPC deadline exceeded"),
         }
     }
-    let (sender,receiver)=mpsc::channel(128);
+    let (route,receiver)=tokio::sync::watch::channel(None);
     let bind:IpAddr=std::env::var("ACRUX_BIND").unwrap_or_else(|_|"127.0.0.1".into()).parse()?;
     let listener=tokio::net::TcpListener::bind((bind,port)).await?;
-    let router=Router::new().route("/",post(rpc)).layer(DefaultBodyLimit::max(64*1024)).with_state(sender);
+    let port=listener.local_addr()?.port();
+    let router=Router::new().route("/",post(rpc)).layer(DefaultBodyLimit::max(64*1024)).with_state(receiver);
     let task=tokio::spawn(async move {axum::serve(listener,router.into_make_service_with_connect_info::<SocketAddr>()).await?;Ok(())});
     println!("member RPC listening on {bind}:{port}");
-    Ok((receiver,task))
+    Ok(MemberRpcListener { route, task, #[cfg(test)] port })
 }
 
-pub(crate) fn rpc(request:RpcRequest,member:Option<&mut MemberProposer>,executor:&mut SvmExecutor,slot:u64) {
+#[cfg(test)]
+#[tokio::test]
+async fn member_rpc_keeps_its_address_and_replaces_the_session_queue() {
+    let listener = bind_rpc(0).await.unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.port);
+    let client = reqwest::Client::new();
+    let read = || async {
+        client.post(&url).json(&json!({"jsonrpc":"2.0","id":1,"method":"getSlot"}))
+            .send().await.unwrap().json::<Value>().await.unwrap()
+    };
+    assert_eq!(read().await["error"]["code"], -32005);
+    for slot in [37, 91] {
+        let mut requests = listener.attach();
+        let served = async {
+            let request = requests.recv().await.unwrap();
+            request.reply.send(Ok(json!(slot))).unwrap();
+        };
+        let (response, ()) = tokio::join!(read(), served);
+        assert_eq!(response["result"], slot);
+        drop(requests);
+        assert_eq!(read().await["error"]["code"], -32005);
+    }
+}
+
+pub(crate) fn rpc(request:RpcRequest,member:Option<&mut MemberProposer>,executor:&mut SvmExecutor,slot:u64,finalized:&crate::execution::ExecutorCheckpoint) {
     let result=(||->Result<Value>{
         let arg=|index:usize|request.params.get(index).cloned().unwrap_or(Value::Null);
-        let context=json!({"slot":slot});
+        let config = match request.method.as_str() {
+            "getSlot" | "getBlockHeight" | "getLatestBlockhash" => arg(0),
+            "getBalance" | "isBlockhashValid" | "sendTransaction" => arg(1),
+            _ => Value::Null,
+        };
+        let commitment = if request.method == "sendTransaction" { "preflightCommitment" } else { "commitment" };
+        let state = match config[commitment].as_str().unwrap_or("finalized") {
+            "finalized" | "confirmed" => Some(finalized),
+            "processed" => None,
+            _ => anyhow::bail!("Unsupported commitment"),
+        };
+        let bank_slot = executor.bank_slot(state);
+        if let Some(minimum) = config["minContextSlot"].as_u64() {
+            ensure!(bank_slot >= minimum, "Minimum context slot has not been reached");
+        }
+        let context=json!({"slot":bank_slot});
         match request.method.as_str() {
-            "getSlot"=>Ok(json!(slot)),
+            "getSlot" | "getBlockHeight"=>Ok(json!(bank_slot)),
+            "isBlockhashValid" => Ok(json!({"context":context,"value":executor.blockhash_known_at(state,arg(0).as_str().context("blockhash")?)})),
             "getBalance"=>{
                 let address=if request.params.is_array(){arg(0).as_str().context("address")?.to_owned()}else{request.params["address"].as_str().context("address")?.to_owned()};
-                let value=executor.balance(&address)?;
+                let value=executor.account_at(state,&address)?.map_or(0,|account| account.lamports);
                 Ok(if request.params.is_array(){json!({"context":context,"value":value})}else{json!({"address":address,"lamports":value.to_string()})})
             }
             "getLatestBlockhash"=>{
-                let hash=executor.latest_blockhash();
-                Ok(if request.params.is_array(){json!({"context":context,"value":{"blockhash":hash,"lastValidBlockHeight":slot+crate::execution::BLOCKHASH_AGE_SLOTS-8}})}else{json!({"blockhash":hash,"startedSlot":slot})})
+                let (hash, last_valid)=executor.rpc_blockhash(state);
+                Ok(if request.params.is_array(){json!({"context":context,"value":{"blockhash":hash,"lastValidBlockHeight":last_valid}})}else{json!({"blockhash":hash,"startedSlot":slot})})
             }
             "sendTransaction"=>{
                 let member=member.context("This identity is not in the finalized validator catalog yet")?;

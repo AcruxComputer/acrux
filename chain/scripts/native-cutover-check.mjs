@@ -193,7 +193,8 @@ try {
 
   const converted = await until('The configured native cut-over', Math.ceil(nativeFromSlot / 20) + 120, async () => {
     const supply = await rpc('getNativeSupply')
-    return supply && BigInt(supply.creditedLamports) === beforeAmount * scale ? supply : null
+    if (!supply || BigInt(supply.creditedLamports) !== beforeAmount * scale) return null
+    return await acrux.getSlot('finalized') >= nativeFromSlot ? supply : null
   })
   assert.equal(BigInt(converted.scale), scale)
   assert.equal(converted.mint, mint.toBase58())
@@ -214,7 +215,8 @@ try {
 
   const afterDeposit = await deposit(afterAmount)
   await until('Native deposit after the cut-over', 90, async () => BigInt((await rpc('getNativeSupply')).creditedLamports) === (beforeAmount + afterAmount) * scale)
-  assert.equal(BigInt(await acrux.getBalance(holder.publicKey, 'finalized')), (beforeAmount + afterAmount) * scale)
+  await until('The post-cut-over deposit finalizes in the holder account', 90,
+    async () => BigInt(await acrux.getBalance(holder.publicKey, 'finalized')) === (beforeAmount + afterAmount) * scale)
   assert.equal((await acrux.getTokenSupply(bridgedMint, 'finalized')).value.amount, '0')
   await send(solana, [createAssociatedTokenAccountIdempotentInstruction(holder.publicKey, destination, recipient, mint, TOKEN_PROGRAM_ID)], holder)
   const count = await onAcrux.account.outbound.fetchNullable(outbound)

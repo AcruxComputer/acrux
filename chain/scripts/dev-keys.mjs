@@ -31,7 +31,7 @@ export function devKeypair(label) {
 
 export const chainDir = join(dirname(fileURLToPath(import.meta.url)), '..')
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const dir = join(chainDir, 'keys', 'dev')
   mkdirSync(dir, { recursive: true })
   for (const label of LABELS) {

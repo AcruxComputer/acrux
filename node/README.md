@@ -91,6 +91,8 @@ Proofs become readable only after their execution state is durable. A finalized 
 
 `getCblockProof` accepts exactly one selector: `{consensusSlot}` for that cblock in the rolling window or archive, `{epoch}` for a retained representative of that bridge epoch, or `{latest: true}` for the newest finalized proof held. Proofs include `epochSlots`, `chainId`, the hash preimage, encoded outbox entries and the validators' signed votes. A cblock outside both the rolling window and archive answers `NOT_FOUND`.
 
+With `creditRefundFromSlot` active, `getBridgeRefunds` lists skipped deposits authorized for return, in ascending sequence order. Pass `{"fromSequence":"0","limit":100}` to start. Each item gives the sequence, the consensus slot of its proof (`cblock`), and the skip reason. Continue with `nextSequence`. `hasMore` indicates another page at the current finalized frontier. Read the proof with `getCblockProof {"consensusSlot":<cblock>}`. The activation slot must be a bridge-epoch boundary. See [the relayer guide](../docs/bridge-relayer.md#skipped-deposit-refunds) for payout and accounting.
+
 ## Stake on Acrux
 
 From node 0.4.18, two optional bridge-rule fields enable native ACRUX staking:
@@ -228,19 +230,19 @@ setup, the exact vault equation and the deferred validator check are in
 
 ## Build
 
-```bash
-cargo build --release -p acrux-node
-cargo test --release --workspace
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build.ps1 --release
+powershell -ExecutionPolicy Bypass -File scripts/build.ps1 test --release --workspace
 ```
 
-OpenSSL is vendored and built from source on the first build, which needs a C compiler and Perl. `../deploy/Dockerfile` builds the same binary for the host images.
+The helper keeps `CARGO_TARGET_DIR` at `node/target` and reuses the static OpenSSL already built there. A first build on a clean machine needs MSVC and a full Perl (`PERL`). On Linux, `cargo build --release -p acrux-node`, as `../deploy/Dockerfile` does for the host images.
 
 ## Run
 
 From `backend/node/` (the default genesis path, `../chain/genesis/acrux-net.json`, is relative to it):
 
-```bash
-./target/release/acrux net up
+```powershell
+.\target\release\acrux.exe net up
 ```
 
 Twelve validators, four per hub, three proposers per window drawn by Algorithm 3, link delays from the cities' distances at two thirds of light speed in fibre plus 8 ms, 50 generated transfers a second. The genesis carries the demo pool program, its AXA and AXB mints and vaults, and the faucet.
@@ -263,7 +265,7 @@ Twelve validators, four per hub, three proposers per window drawn by Algorithm 3
 
 Environment (`.env.example`): `ACRUX_BCU` (2,000,000 CU per track), `ACRUX_INCLUSION_FEE` (1,000 lamports), `ACRUX_BASE_FEE` (5,000 lamports per signature, half burned), `ACRUX_RESERVE` (1,000,000 lamports), `ACRUX_FRAGMENT_EXPIRY` (8 slots), `ACRUX_TRAFFIC_RATE`, `ACRUX_RETAIN_SLOTS`, `ACRUX_KEEP_DAYS` (7) and `ACRUX_KEEP_MAX` (200,000) for the kept transactions, `ACRUX_BIND` (127.0.0.1; 0.0.0.0 in a container), `ACRUX_CORS_ORIGINS`.
 
-The node runs at high process priority with raised thread priority, so other work on the machine does not delay a commitment past 2δlocal.
+The node runs at high process priority with raised thread priority, so a busy desktop does not delay a commitment past 2δlocal.
 
 ## Gateway
 
@@ -363,9 +365,8 @@ A validator that falls more than two windows behind catches up: it executes and 
 
 ## Fault Lab
 
-```bash
-./target/release/acrux lab run --scenario last-look --seed acrux-last-look-1 --base-port 5016 --out <dir>
-./target/release/acrux lab run --scenario split-commitments --protocol agreement --seed acrux-agreement-1 --base-port 5016 --out <dir>
+```powershell
+.\target\release\acrux.exe lab run --scenario split-commitments --protocol agreement --seed acrux-agreement-1 --base-port 5062 --out <dir>
 ```
 
 A sandbox of twelve validators runs for 12 s with the scenario's fault in window 4 and writes `events.jsonl` (every protocol event of windows 3 to 5, appended live) and `outcome.json` (protocol, status, outcome, evidence and yardstick). The yardstick keeps node zero's status, votes, certificate kinds and finalization time for every cblock of those three windows. The API runs it per lab run and keeps both in Postgres.
@@ -448,10 +449,14 @@ private-fragment evidence retain their meanings. Under `lanes`, split commitment
 require `lane_skipped`, including the attacker's skip certificate and the other
 finalized lanes. Last-look and equivocation retain their late-drop/slashing
 evidence and use `lane_skipped` instead of a whole-cblock skip. Crash, censorship
-and private-fragment evidence remain unchanged. Run the nine paired cases with
-`node node/scripts/lab-agreement-check.mjs` from `backend/`; it prints each
-run's yardstick, per-lane summary and, for `crash`, the crash window's
-finalization against the window before, and removes its own temporary stores.
+and private-fragment evidence remain unchanged. Run the nine paired regression
+cases with `node node/scripts/lab-agreement-check.mjs` from `backend/`; it writes
+the measured yardsticks, per-lane window summaries and crash-return identity
+mapping and the crash-window comparison with the prior window's median to
+`node/reports/r24-handover.json`
+and removes its own temporary stores.
+
+The last run of each is in `reports/fault-lab/`.
 
 ## CLI
 
@@ -864,7 +869,7 @@ separate smoke report; it makes no Linux performance claim. Allow 5 to 7 minutes
 links to the four FRA co-proposers at a 291 to 296 ms round trip, 3,172 finalized slots
 re-executed in 180 s with every state hash matching, at the net's own pace.
 
-Acrux Net, 600 s fault-free at 50 transfers a second, twelve validators on one machine (`node scripts/summarize-run.mjs <store>` reads a run's `last-run.json`):
+Acrux Net, 600 s fault-free at 50 transfers a second, twelve validators on one machine (`reports/acrux-net-600s.json`):
 
 | | |
 |---|---|
@@ -898,4 +903,4 @@ What a send costs on Acrux Net (10 of each, the live net, a 0.001 ACRUX transfer
 
 The fee is the 5,000-lamport base fee plus 1,000 lamports for each included copy or fragment. A 2-of-3 send costs what a plain send to the same three proposers does, 2,000 lamports more than a plain send to one, and arrives just as fast.
 
-One proposer down for a whole window (`--crash-window`): 0 skips over 120 s, the window continues on P = {1, 2}.
+One proposer down for a whole window: 0 skips over 120 s, the window continues on P = {1, 2} (`reports/proposer-down-120s.json`).

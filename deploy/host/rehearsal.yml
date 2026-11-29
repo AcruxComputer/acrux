@@ -1,0 +1,38 @@
+# Local candidate rehearsal. All ports and persistent resources belong to this stack.
+name: acruxv1
+services:
+  postgres:
+    restart: "no"
+    container_name: acruxv1-postgres
+    volumes: !override [rehearsal-db:/var/lib/postgresql/data]
+  net:
+    container_name: acruxv1-net
+    ports: !override ["127.0.0.1:24830:4930", "127.0.0.1:24831:4931", "127.0.0.1:24833:4940/udp"]
+    volumes: !override [rehearsal-node:/var/lib/acrux]
+    command: ["acrux", "net", "up", "--store", "/var/lib/acrux/net"]
+    restart: "no"
+  api:
+    container_name: acruxv1-api
+    ports: !override ["127.0.0.1:24832:4920"]
+    restart: "no"
+  keeper:
+    container_name: acruxv1-keeper
+    environment:
+      ACRUX_MINT: ""
+      BRIDGE_PROGRAM_ID: ""
+    volumes: !override []
+    restart: "no"
+  caddy:
+    container_name: acruxv1-caddy
+    profiles: [public]
+    ports: !override []
+    volumes: !override []
+volumes:
+  rehearsal-db: { name: acruxv1-db }
+  rehearsal-node: { name: acruxv1-node }
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: "${ACRUX_REHEARSAL_SUBNET:-10.238.74.0/24}"

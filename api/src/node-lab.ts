@@ -7,20 +7,41 @@ import { join } from 'node:path'
 import type { Evidence, LabProtocol, LabRun, LabScenario, ProtocolEvent } from '@acrux/contract'
 import { ProtocolEvent as ProtocolEventSchema } from '@acrux/contract'
 import { scenarios } from '@acrux/contract/fixtures'
-import type { PrismaClient } from '@prisma/client'
+import type { Prisma, PrismaClient } from '@prisma/client'
 import { env } from './config.js'
+import { SessionLease } from './engines/indexer/session-lease.js'
+import { nodeChildEnvironment } from './child-env.js'
 
 type Listener = (event: ProtocolEvent) => void
 type Outcome = { status: 'done' | 'failed'; outcome: string | null; evidence: Evidence[]; yardstick: LabRun['yardstick']; failure: string | null }
 type RunRow = Awaited<ReturnType<PrismaClient['labRun']['findFirstOrThrow']>>
 
 export class NodeLab {
-  private queue: string[] = []
-  /** Runs waiting or running; a public host caps this so sandboxes never pile up. */
-  get pending() { return this.queue.length + (this.running ? 1 : 0) }
-  private running = false
+  private timer: ReturnType<typeof setInterval>
+  private active: Promise<void> | null = null
+  private initialized = false
+  private stopped = false
+  private child: ReturnType<typeof spawn> | null = null
   private listeners = new Map<string, Set<Listener>>()
-  constructor(private db: PrismaClient) {}
+  private lease = new SessionLease({ connectionString: env.DATABASE_URL!, name: 'acrux:fault-lab', onLost: () => {
+    this.initialized = false
+    this.child?.kill()
+  } })
+  constructor(private db: PrismaClient) {
+    this.timer = setInterval(() => this.poll(), 1000)
+    this.timer.unref()
+    this.poll()
+  }
+
+  async pending() { return this.db.labRun.count({ where: { status: { in: ['queued', 'running'] } } }) }
+
+  async close() {
+    this.stopped = true
+    clearInterval(this.timer)
+    this.child?.kill()
+    await this.active
+    await this.lease.release()
+  }
 
   scenario(id: string): LabScenario { return scenarios.find(s => s.id === id)! }
 
@@ -33,15 +54,18 @@ export class NodeLab {
   }
 
   async start(scenario: string, seed: string, protocol: LabProtocol = 'today') {
-    const row = await this.db.labRun.create({ data: { scenario, seed, parameters: { ...this.scenario(scenario).parameters, protocol } } })
-    await this.record(row.id, this.updated(this.view(row)))
-    this.queue.push(row.id)
-    void this.drain()
+    const row = await this.db.$transaction(async tx => {
+      const run = await tx.labRun.create({ data: { scenario, seed, parameters: { ...this.scenario(scenario).parameters, protocol } } })
+      const event = { ...this.updated(this.view(run)), sequence: 0 }
+      await tx.labRunEvent.create({ data: { runId: run.id, sequence: 0, type: event.type, relativeUs: 0n, event: event as object } })
+      return run
+    })
+    this.poll()
     return this.view(row)
   }
 
-  async events(runId: string): Promise<ProtocolEvent[]> {
-    const rows = await this.db.labRunEvent.findMany({ where: { runId }, orderBy: { sequence: 'asc' } })
+  async events(runId: string, after = -1): Promise<ProtocolEvent[]> {
+    const rows = await this.db.labRunEvent.findMany({ where: { runId, sequence: { gt: after } }, orderBy: { sequence: 'asc' } })
     return rows.map(r => r.event as ProtocolEvent)
   }
 
@@ -65,22 +89,56 @@ export class NodeLab {
     for (const event of numbered) for (const listener of this.listeners.get(runId) ?? []) listener(event)
   }
 
+  private poll() {
+    if (this.stopped || this.active) return
+    this.active = this.drain().catch(() => { console.error('Fault Lab queue poll failed.') }).finally(() => { this.active = null })
+  }
+
+  private async finish(id: string, data: Prisma.LabRunUpdateInput) {
+    const event = await this.db.$transaction(async tx => {
+      const row = await tx.labRun.update({ where: { id }, data })
+      const sequence = await tx.labRunEvent.count({ where: { runId: id } })
+      const terminal = { ...this.updated(this.view(row)), sequence } as ProtocolEvent
+      await tx.labRunEvent.create({ data: { runId: id, sequence, type: terminal.type, relativeUs: 0n, event: terminal as object } })
+      return terminal
+    })
+    for (const listener of this.listeners.get(id) ?? []) listener(event)
+  }
+
+  private async interrupt(id: string) {
+    await this.finish(id, { status: 'failed_to_start', finishedAt: new Date(), failure: 'The sandbox was interrupted before recording an outcome.' })
+  }
+
   private async drain() {
-    if (this.running) return
-    this.running = true
-    try {
-      for (let id = this.queue.shift(); id; id = this.queue.shift()) await this.execute(id)
-    } finally { this.running = false }
+    if (!await this.lease.acquire()) return
+    if (!this.initialized) {
+      const abandoned = await this.db.labRun.findMany({ where: { status: 'running' }, select: { id: true } })
+      for (const { id } of abandoned) {
+        if (!this.lease.held) return
+        await this.interrupt(id)
+      }
+      this.initialized = true
+    }
+    while (!this.stopped && this.lease.held) {
+      const row = await this.db.labRun.findFirst({ where: { status: 'queued' }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] })
+      if (!row || !this.lease.held) return
+      try { await this.execute(row.id) } catch {
+        this.child?.kill()
+        if (this.lease.held) await this.interrupt(row.id)
+      } finally { this.child = null }
+    }
   }
 
   private async execute(id: string) {
     const dir = join(env.LAB_DIR, id)
     mkdirSync(dir, { recursive: true })
-    let row = await this.db.labRun.update({ where: { id }, data: { status: 'running', startedAt: new Date() } })
+    const row = await this.db.labRun.update({ where: { id }, data: { status: 'running', startedAt: new Date() } })
     await this.record(id, this.updated(this.view(row)))
+    if (this.stopped || !this.lease.held) return
     const protocol = (row.parameters as { protocol?: LabProtocol }).protocol ?? 'today'
     const child = spawn(env.ACRUX_BIN, ['lab', 'run', '--scenario', row.scenario, '--seed', row.seed, '--protocol', protocol, '--base-port', String(env.LAB_BASE_PORT), '--out', dir, '--genesis', env.ACRUX_GENESIS],
-      { cwd: env.ACRUX_NODE_DIR, stdio: ['ignore', 'ignore', 'pipe'] })
+      { cwd: env.ACRUX_NODE_DIR, env: nodeChildEnvironment(true), windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
+    this.child = child
     let stderr = ''
     child.stderr.on('data', d => { stderr = (stderr + d).slice(-2000) })
     // Tail events.jsonl while the sandbox runs.
@@ -99,16 +157,16 @@ export class NodeLab {
     let code: number | null | undefined
     while (code === undefined) {
       code = await Promise.race([exited, new Promise<undefined>(r => setTimeout(r, 250))])
+      if (!this.lease.held) return
       await tail()
     }
     const outcomePath = join(dir, 'outcome.json')
     const outcome: Outcome | null = existsSync(outcomePath) ? JSON.parse(readFileSync(outcomePath, 'utf8')) : null
     const failed = code !== 0 || !outcome
-    row = await this.db.labRun.update({ where: { id }, data: {
+    await this.finish(id, {
       status: failed && !outcome ? 'failed_to_start' : 'done', finishedAt: new Date(),
       outcome: outcome ? { outcome: outcome.outcome, evidence: outcome.evidence, yardstick: outcome.yardstick } : undefined,
-      failure: outcome?.failure ?? (failed ? `The sandbox stopped (exit ${code}). ${stderr.trim().split('\n').pop() ?? ''}`.trim() : undefined) } })
-    await this.record(id, this.updated(this.view(row)))
+      failure: outcome?.failure ?? (failed ? `The sandbox stopped (exit ${code}). ${stderr.trim().split('\n').pop() ?? ''}`.trim() : undefined) })
     rmSync(dir, { recursive: true, force: true })
   }
 }

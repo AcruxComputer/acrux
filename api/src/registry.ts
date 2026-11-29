@@ -1,10 +1,7 @@
-// The Hub Registry read model, one per chain: Acrux's own registry (read through Acrux's
-// Solana-compatible RPC) and the one on Solana mainnet. Each tick (REGISTRY_POLL_SECONDS) it reads the epoch and the program's
-// newest signature, two calls; only when either changed does it read the program's accounts on the
-// Solana RPC, join them with the stake snapshot and the node's own stake caps (`acrux schedule`, the
-// code path the node's schedule runs), and writes hubs and members to Postgres in one transaction.
-import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+// Registry and activated vote stake from each chain. Solana refreshes on a registry signature
+// or epoch change. Acrux also refreshes when the confirmed slot changes. The node computes
+// proposer caps and the database publishes all hub and member rows in one transaction.
+import { parseExact } from './engines/rpc/json.js'
 import { Address, Count, U64, type Hub, type Member, type RegistryConfig } from '@acrux/contract'
 import { z } from 'zod'
 import { fromBase64, toBase58 } from './engines/core/encoding.js'
@@ -31,8 +28,8 @@ class Reader {
 }
 
 type ChainRegistry = { depositLamports: bigint; registrationFeeBps: number; cooldownEpochs: bigint; inactivityEpochs: bigint; minMembers: number; codeMinLen: number; codeMaxLen: number }
-type ChainHub = { address: string; code: string; x: number; y: number; z: number; registrant: string; depositLamports: bigint; createdEpoch: bigint; lastActiveEpoch: bigint }
-type ChainMembership = { address: string; identity: string; hub: string; joinedEpoch: bigint; effectiveEpoch: bigint; pending: 'none' | 'leave' | 'move'; pendingHub: string; pendingEpoch: bigint; cooldownUntilEpoch: bigint }
+type ChainHub = { address: string; id: bigint; code: string; x: number; y: number; z: number; registrant: string; depositLamports: bigint; createdEpoch: bigint; lastActiveEpoch: bigint }
+type ChainMembership = { address: string; identity: string; hub: string; hubId: bigint; joinedEpoch: bigint; effectiveEpoch: bigint; pending: 'none' | 'leave' | 'move'; pendingHub: string; pendingHubId: bigint; pendingEpoch: bigint; cooldownUntilEpoch: bigint }
 const HubActivation = z.object({ hubCode: z.string().min(1), formedOutside: z.boolean(), activatedAtEpoch: Count.nullable(), active: z.boolean() })
 type HubActivation = z.infer<typeof HubActivation>
 const ValidatorSet = z.object({ epoch: Count, cutoffSlot: Count.nullable(), catalog: z.array(Address), genesisIdentities: z.array(Address),
@@ -43,17 +40,22 @@ function decodeRegistry(b: Uint8Array): ChainRegistry {
   return { depositLamports: r.u64(), registrationFeeBps: r.u16(), cooldownEpochs: r.u64(), inactivityEpochs: r.u64(), minMembers: r.u32(), codeMinLen: r.u8(), codeMaxLen: r.u8() }
 }
 function decodeHub(address: string, b: Uint8Array): ChainHub {
-  const r = new Reader(b); r.u64()
+  const r = new Reader(b); const id = r.u64()
   const code = r.code(), x = r.i32(), y = r.i32(), z = r.i32(), registrant = r.key(), depositLamports = r.u64()
   r.u32(); r.u32(); r.u32(); r.u64()
-  return { address, code, x, y, z, registrant, depositLamports, createdEpoch: r.u64(), lastActiveEpoch: r.u64() }
+  return { address, id, code, x, y, z, registrant, depositLamports, createdEpoch: r.u64(), lastActiveEpoch: r.u64() }
 }
-function decodeMembership(address: string, b: Uint8Array): ChainMembership {
+function decodeMembership(address: string, b: Uint8Array, epoch: bigint): ChainMembership {
   const r = new Reader(b)
-  const identity = r.key(), hub = r.key(); r.u64()
+  const identity = r.key(), hub = r.key(), hubId = r.u64()
   const joinedEpoch = r.u64(), effectiveEpoch = r.u64(), pending = (['none', 'leave', 'move'] as const)[r.u8()]!
-  const pendingHub = r.key(); r.u64()
-  return { address, identity, hub, joinedEpoch, effectiveEpoch, pending, pendingHub, pendingEpoch: r.u64(), cooldownUntilEpoch: r.u64() }
+  const pendingHub = r.key(), pendingHubId = r.u64(), pendingEpoch = r.u64(), cooldownUntilEpoch = r.u64()
+  if (pending !== 'none' && pendingEpoch <= epoch) {
+    // Membership::settle takes effect at the boundary even before its next on-chain write.
+    return { address, identity, hub: pendingHub, hubId: pendingHubId, joinedEpoch: pending === 'move' ? pendingEpoch - 1n : joinedEpoch,
+      effectiveEpoch: pendingEpoch, pending: 'none', pendingHub: '', pendingHubId: 0n, pendingEpoch: 0n, cooldownUntilEpoch }
+  }
+  return { address, identity, hub, hubId, joinedEpoch, effectiveEpoch, pending, pendingHub, pendingHubId, pendingEpoch, cooldownUntilEpoch }
 }
 
 /** WGS84 ECEF (metres) to geodetic latitude and longitude, Bowring's method. */
@@ -71,73 +73,75 @@ export function regionOf(latitude: number, longitude: number) {
 }
 
 export type Chain = 'acrux' | 'solana'
-/** Where a chain's stake comes from: the total, and each identity's stake, in lamports. */
-export type StakeSource = { refresh(): Promise<void>; total(): bigint; of(identity: string): bigint }
+const VoteAccount = z.object({ nodePubkey: Address, activatedStake: z.union([Count, U64]) })
+const VoteAccounts = z.object({ current: z.array(VoteAccount), delinquent: z.array(VoteAccount) })
 
-type Snapshot = { totalStakeLamports: string; validators: Record<string, string> }
-/** Solana: a mainnet-shaped snapshot; an identity it doesn't list draws 50k to 6.4M SOL from its own hash. */
-export function solanaStake(): StakeSource {
-  const snapshot: Snapshot = JSON.parse(readFileSync(new URL('../fixtures/stake-snapshot.json', import.meta.url), 'utf8'))
-  return {
-    refresh: async () => {},
-    total: () => BigInt(snapshot.totalStakeLamports),
-    of: identity => {
-      const listed = snapshot.validators[identity]
-      if (listed) return BigInt(listed)
-      const u = createHash('sha256').update(identity).digest().readUInt32LE(0) / 2 ** 32
-      return BigInt(Math.round(50_000 * 2 ** (u * 7))) * 1_000_000_000n
-    },
-  }
+async function rpc<T>(url: string, method: string, params: unknown): Promise<T> {
+  const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(5000) })
+  if (!response.ok) throw new Error(`${method} returned HTTP ${response.status}.`)
+  const body = parseExact(await response.text()) as { result?: T; error?: { message: string } }
+  if (body?.error) throw new Error(body.error.message)
+  if (!body || !Object.hasOwn(body, 'result')) throw new Error(`${method} returned no result.`)
+  return body.result as T
 }
-/** Acrux: the stake of the chain's own validators (`getVoteAccounts`); others have none. */
-export function acruxStake(gatewayUrl: string): StakeSource {
-  let stakes = new Map<string, bigint>()
-  return {
-    refresh: async () => {
-      const response = await fetch(gatewayUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getVoteAccounts', params: [] }), signal: AbortSignal.timeout(5000) })
-      const accounts = (await response.json() as { result?: { current: { nodePubkey: string; activatedStake: number }[] } }).result?.current ?? []
-      stakes = new Map(accounts.map(a => [a.nodePubkey, BigInt(a.activatedStake)]))
-    },
-    total: () => [...stakes.values()].reduce((s, v) => s + v, 0n),
-    of: identity => stakes.get(identity) ?? 0n,
+
+export async function readVoteStake(url: string) {
+  const accounts = VoteAccounts.parse(await rpc(url, 'getVoteAccounts', [{ commitment: 'confirmed' }]))
+  const stakes = new Map<string, bigint>()
+  let total = 0n
+  for (const account of [...accounts.current, ...accounts.delinquent]) {
+    const stake = BigInt(account.activatedStake)
+    stakes.set(account.nodePubkey, (stakes.get(account.nodePubkey) ?? 0n) + stake)
+    total += stake
   }
+  return { total, of: (identity: string) => stakes.get(identity) ?? 0n }
 }
-/** The schedule binary takes stakes in units of 1,000 lamports, exact for both chains' stakes. */
+/** The schedule binary takes stakes in units of 1,000 lamports, with sub-unit balances rounded down. */
 const UNIT = 1_000n
 
 export type RegistryState = { config: ChainRegistry | null; epoch: number; slot: number; readAt: number | null; error: string | null }
 
 export class RegistryIndexer {
   state: RegistryState = { config: null, epoch: 0, slot: 0, readAt: null, error: null }
+  totalStake = 0n
+  private stopped = false
+  private active?: Promise<void>
   private timer?: NodeJS.Timeout
   private seen = ''
   private exchangeMembers: ReadonlyMap<string, ReadonlySet<string>> = new Map()
   private hubActivations = new Map<string, HubActivation>()
-  constructor(private db: PrismaClient, readonly chain: Chain, private rpcUrl: string, private programId: string, private pollMs: number, readonly stake: StakeSource, private cluster: 'localnet' | 'mainnet-beta' | 'acrux') {}
+  constructor(private db: PrismaClient, readonly chain: Chain, private rpcUrl: string, private programId: string, private pollMs: number, private cluster: 'localnet' | 'mainnet-beta' | 'acrux') {}
 
-  start() { const tick = () => this.refresh().catch(e => { this.state.error = String(e?.message ?? e) }).finally(() => { this.timer = setTimeout(tick, this.pollMs) }); tick() }
-  stop() { clearTimeout(this.timer) }
+  start() {
+    const tick = () => {
+      this.active = this.refresh().catch(error => { this.state.error = String(error?.message ?? error) }).finally(() => {
+        if (!this.stopped) this.timer = setTimeout(tick, this.pollMs)
+      })
+    }
+    tick()
+  }
+
+  async stop() {
+    this.stopped = true
+    clearTimeout(this.timer)
+    await this.active
+  }
   effectiveHubMembers() { return this.exchangeMembers }
   hubActivation(code: string) { return this.hubActivations.get(code) }
 
-  private async rpc<T>(method: string, params: unknown): Promise<T> {
-    const response = await fetch(this.rpcUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(5000) })
-    const body = await response.json() as { result?: T; error?: { message: string } }
-    if (body.error) throw new Error(body.error.message)
-    return body.result as T
-  }
-
   async refresh() {
-    const [epochInfo, newest] = await Promise.all([
-      this.rpc<{ epoch: number; absoluteSlot: number }>('getEpochInfo', [{ commitment: 'confirmed' }]),
-      this.rpc<{ signature: string }[]>('getSignaturesForAddress', [this.programId, { limit: 1, commitment: 'confirmed' }]),
-    ])
-    // A Stake instruction need not touch the registry, so Acrux's live stake is read every tick.
-    const seen = `${epochInfo.epoch}:${this.chain === 'acrux' ? epochInfo.absoluteSlot : newest[0]?.signature ?? epochInfo.absoluteSlot}`
-    if (seen === this.seen) return
-    const [validatorSet] = await Promise.all([
-      this.chain === 'acrux' ? this.rpc<unknown>('getValidatorSet', { epoch: epochInfo.epoch }).then(value => ValidatorSet.parse(value)) : Promise.resolve(null),
-      this.stake.refresh(),
+    const epochInfo = await rpc<{ epoch: number; absoluteSlot: number }>(this.rpcUrl, 'getEpochInfo', [{ commitment: 'confirmed' }])
+    const newest = this.chain === 'solana'
+      ? await rpc<{ signature: string; slot: number }[]>(this.rpcUrl, 'getSignaturesForAddress', [this.programId, { limit: 1, commitment: 'confirmed', minContextSlot: epochInfo.absoluteSlot }])
+      : []
+    const seen = `${epochInfo.epoch}:${this.chain === 'acrux' ? epochInfo.absoluteSlot : newest[0]?.signature ?? 'empty'}`
+    if (seen === this.seen) {
+      this.state.error = null
+      return
+    }
+    const [validatorSet, stake] = await Promise.all([
+      this.chain === 'acrux' ? rpc<unknown>(this.rpcUrl, 'getValidatorSet', { epoch: epochInfo.epoch }).then(value => ValidatorSet.parse(value)) : Promise.resolve(null),
+      readVoteStake(this.rpcUrl),
     ])
     if (validatorSet && validatorSet.epoch !== epochInfo.epoch) throw new Error('The node returned a different validator-set epoch.')
     const admitted = new Map(validatorSet?.members.map(member => [member.identity, member]) ?? [])
@@ -147,8 +151,8 @@ export class RegistryIndexer {
     const activations = new Map(validatorSet?.hubs?.map(hub => [hub.hubCode, hub]) ?? [])
     if (validatorSet && (admitted.size !== validatorSet.members.length || validatorSet.members.some(member => member.validatorKind !== (genesis.has(member.identity) ? 'genesis' : 'external')))) throw new Error('The node returned inconsistent validator identities.')
     if (validatorSet?.hubs && activations.size !== validatorSet.hubs.length) throw new Error('The node returned duplicate hub activation records.')
-    const stakeOf = (identity: string) => this.stake.of(identity), totalStake = this.stake.total()
-    const accounts = await this.rpc<{ pubkey: string; account: { data: [string, string] } }[]>('getProgramAccounts', [this.programId, { encoding: 'base64', commitment: 'confirmed' }])
+    const { of: stakeOf, total: totalStake } = stake
+    const accounts = await rpc<{ pubkey: string; account: { data: [string, string] } }[]>(this.rpcUrl, 'getProgramAccounts', [this.programId, { encoding: 'base64', commitment: 'confirmed', minContextSlot: Math.max(epochInfo.absoluteSlot, newest[0]?.slot ?? 0) }])
     const epoch = BigInt(epochInfo.epoch)
     let config: ChainRegistry | null = null
     const hubs: ChainHub[] = [], memberships: ChainMembership[] = []
@@ -157,15 +161,19 @@ export class RegistryIndexer {
       const tag = [...bytes.subarray(0, 8)].join()
       if (tag === discriminators.registry.join()) config = decodeRegistry(bytes)
       else if (tag === discriminators.hub.join()) hubs.push(decodeHub(pubkey, bytes))
-      else if (tag === discriminators.membership.join()) memberships.push(decodeMembership(pubkey, bytes))
+      else if (tag === discriminators.membership.join()) memberships.push(decodeMembership(pubkey, bytes, epoch))
     }
     // A membership counts for its hub from its effective epoch until a leave or move takes effect.
-    const counted = (m: ChainMembership) => m.effectiveEpoch <= epoch && !(m.pending !== 'none' && m.pendingEpoch <= epoch)
+    const counted = (m: ChainMembership) => m.effectiveEpoch <= epoch
     const byAddress = new Map(hubs.map(h => [h.address, h]))
+    const matchingHub = (address: string, id: bigint) => {
+      const hub = byAddress.get(address)
+      return hub?.id === id ? hub : undefined
+    }
     const effective = hubs.map(h => ({ code: h.code, region: regionOf(geodetic(h.x, h.y, h.z).latitude, geodetic(h.x, h.y, h.z).longitude),
       members: frozen
         ? validatorSet!.members.filter(m => m.hub === h.code && BigInt(m.stake) > 0n).map(m => ({ identity: m.identity, stake: Number(BigInt(m.stake) / UNIT) }))
-        : memberships.filter(m => m.hub === h.address && counted(m) && stakeOf(m.identity) > 0n).map(m => ({ identity: m.identity, stake: Number(stakeOf(m.identity) / UNIT) })) }))
+        : memberships.filter(m => m.hub === h.address && m.hubId === h.id && counted(m) && stakeOf(m.identity) > 0n).map(m => ({ identity: m.identity, stake: Number(stakeOf(m.identity) / UNIT) })) }))
     const caps = new Map((await hubStakes(effective)).map(h => [h.code, h]))
     const minimumStake = totalStake / 100n
     const minMembers = config?.minMembers ?? 4
@@ -186,8 +194,7 @@ export class RegistryIndexer {
       }
       for (const m of memberships) {
         const fixed = frozen ? admitted.get(m.identity) : undefined
-        const moved = m.pending === 'move' && m.pendingEpoch <= epoch
-        const hub = fixed ? hubs.find(hub => hub.code === fixed.hub) : byAddress.get(moved ? m.pendingHub : m.hub)
+        const hub = fixed ? hubs.find(hub => hub.code === fixed.hub) : matchingHub(m.hub, m.hubId)
         if (!hub) continue
         const capRow = caps.get(hub.code)?.members.find(c => c.identity === m.identity)
         const stake = stakeOf(m.identity)
@@ -196,20 +203,18 @@ export class RegistryIndexer {
           capped: capRow?.capped ?? false, effectiveEpoch: m.effectiveEpoch, cooldownUntilEpoch: m.cooldownUntilEpoch,
           validatorKind: validatorSet ? genesis.has(m.identity) ? 'genesis' : 'external' : null,
           admittedAtEpoch: admitted.has(m.identity) ? BigInt(admitted.get(m.identity)!.admittedAtEpoch) : null,
-          pendingHubCode: m.pending === 'move' ? byAddress.get(m.pendingHub)?.code ?? null : null,
+          pendingHubCode: m.pending === 'move' ? matchingHub(m.pendingHub, m.pendingHubId)?.code ?? null : null,
           leavingEpoch: m.pending === 'leave' ? m.pendingEpoch : null, indexedSlot: BigInt(epochInfo.absoluteSlot),
           joinedEpoch: m.joinedEpoch } })
       }
     })
     const exchangeMembers = new Map(hubs.map(hub => [hub.code, new Set<string>()]))
     for (const member of memberships) {
-      const changed = member.pending !== 'none' && member.pendingEpoch <= epoch
-      if (changed && member.pending === 'leave') continue
-      const hub = byAddress.get(changed ? member.pendingHub : member.hub)
-      const effectiveEpoch = changed ? member.pendingEpoch : member.effectiveEpoch
-      if (hub && effectiveEpoch <= epoch) exchangeMembers.get(hub.code)!.add(member.identity)
+      const hub = matchingHub(member.hub, member.hubId)
+      if (hub && counted(member)) exchangeMembers.get(hub.code)!.add(member.identity)
     }
     this.exchangeMembers = exchangeMembers
+    this.totalStake = totalStake
     this.hubActivations = activations
     this.state = { config, epoch: epochInfo.epoch, slot: epochInfo.absoluteSlot, readAt: Date.now(), error: null }
     this.seen = seen
@@ -222,7 +227,7 @@ export class RegistryIndexer {
       depositLamports: c ? c.depositLamports.toString() : null, registrationFeeBps: c?.registrationFeeBps ?? null,
       cooldownEpochs: c ? Number(c.cooldownEpochs) : null, inactivityEpochs: c ? Number(c.inactivityEpochs) : null,
       codeRules: { pattern: c ? `^[A-Z]{${c.codeMinLen},${c.codeMaxLen}}$` : null, minLength: c?.codeMinLen ?? null, maxLength: c?.codeMaxLen ?? null },
-      minimumMembers: c?.minMembers ?? null, minimumStake: (this.stake.total() / 100n).toString(), currentEpoch: this.state.epoch,
+      minimumMembers: c?.minMembers ?? null, minimumStake: (this.totalStake / 100n).toString(), currentEpoch: this.state.epoch,
       missingConfiguration: c ? [] : ['the registry account (initialize has not run on this cluster)'] }
   }
 }

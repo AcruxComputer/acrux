@@ -1,5 +1,5 @@
 // Road build 3, step 4: a token's round trip, Solana to Acrux and back, on the local validator.
-// Starts the validator with acrux_bridge, and an Acrux net whose bridge rule starts at slot 0
+// Starts the validator in WSL with acrux_bridge, and an Acrux net whose bridge rule starts at slot 0
 // with the same program placed on Acrux. Seeds the light client, deposits 2,500 tokens for an Acrux
 // holder, waits for the credit, withdraws 1,000 on Acrux to a Solana recipient, relays the cblock
 // of the burn and checks the payout from the vault. Stops both.
@@ -17,12 +17,13 @@ import { bridgeProgram, cblockProof, relay, seed } from './bridge-relay.mjs'
 
 const chain = resolve(import.meta.dirname, '..')
 const node = resolve(chain, '../node')
-const acrux = resolve(node, process.argv[2] ?? 'target/release/acrux')
+const acrux = resolve(node, process.argv[2] ?? 'target/release/acrux.exe')
 const program = 'EDm6HxGArNEgGfWRZwvj42f4euc9oPQWVUwUbkK3PEe5'
 if (!process.env.ACRUX_IDENTITY_SEED?.trim() || process.env.ACRUX_IDENTITY_SEED.trim() === '20261116') throw new Error('Set a private local-check ACRUX_IDENTITY_SEED before running a bridge check.')
 const solanaUrl = 'http://127.0.0.1:4990'
 const epochSlots = 1536 // Short rule for a local hand-off within the check.
 const gateway = 'http://127.0.0.1:4930'
+const wsl = (p) => p.replace(/^([A-Za-z]):/, (_, d) => `/mnt/${d.toLowerCase()}`).replaceAll('\\', '/')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const rpc = async (url, method, params) => (await (await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()).result
 const up = async (url) => { for (let i = 0; i < 120; i++) { if ((await rpc(url, 'getSlot', []).catch(() => 0)) > 2) return; await sleep(1000) } throw new Error(`${url} did not start`) }
@@ -49,7 +50,7 @@ if (generated.status !== 0) throw new Error('Local bridge genesis generation fai
 const genesis = JSON.parse(readFileSync(genesisPath, 'utf8'))
 for (const entry of genesis.programs) entry.path = resolve(chain, entry.path)
 writeFileSync(genesisPath, JSON.stringify(genesis))
-const validator = spawn('bash', [join(chain, 'scripts/validator.sh'), state, '32', '--upgradeable-program', program, join(chain, 'target/deploy/acrux_bridge.so'), join(chain, 'keys/dev/local-authority.json')], { stdio: 'ignore' })
+const validator = spawn('wsl.exe', ['--exec', 'bash', wsl(join(chain, 'scripts/validator.sh')), wsl(state), '32', '--upgradeable-program', program, wsl(join(chain, 'target/deploy/acrux_bridge.so')), wsl(join(chain, 'keys/dev/local-authority.json'))], { stdio: 'ignore' })
 let net = spawn(acrux, ['net', 'up', '--genesis', genesisPath, '--store', join(store, 'net')], { cwd: node, env, stdio: 'ignore' })
 let ok = false
 try {
@@ -97,6 +98,14 @@ try {
   const restored = await cblockProof(gateway, cblock)
   if (JSON.stringify(restored) !== JSON.stringify(proof)) throw new Error('M3: withdrawal proof changed or disappeared after net restart.')
   console.log('M3: withdrawal proof served after restarting the saved net')
+  // Every intervening epoch needs its own certified handoff before this payout can be attested.
+  const seededEpoch = Math.floor(first.consensusSlot * 4 / epochSlots)
+  const withdrawalEpoch = Math.floor(cblock * 4 / epochSlots)
+  for (let epoch = seededEpoch + 1; epoch < withdrawalEpoch; epoch++) {
+    const handoff = await until(`the validator handoff for epoch ${epoch + 1}`, 60,
+      () => rpc(gateway, 'getCblockProof', { epoch }))
+    await relay(solana, handoff)
+  }
   const vaultBefore = (await getAccount(solana.provider.connection, PublicKey.findProgramAddressSync([Buffer.from('vault'), solanaMint.toBuffer()], solana.programId)[0])).amount
   const relayed = await relay(solana, proof)
   console.log('relayed:', JSON.stringify({ slot: relayed.slot, epoch: relayed.epoch, certified: relayed.certified, released: relayed.released, transactions: relayed.transactions.length }))
@@ -115,7 +124,7 @@ try {
   ok = relayed.certified && paid === 1_000_000_000n && vaultBefore - vaultAfter === 1_000_000_000n && left === '1500000000' && again.released.length === 0
 } finally {
   await new Promise(resolve => { if (net.exitCode !== null) return resolve(); net.once('exit', resolve); net.kill() })
-  validator.kill('SIGTERM')
+  spawnSync('wsl.exe', ['--exec', 'kill', readFileSync(join(state, 'validator.pid'), 'utf8').trim()])
   await sleep(2000)
   rmSync(state, { recursive: true, force: true })
   rmSync(store, { recursive: true, force: true })

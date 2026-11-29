@@ -5,10 +5,10 @@ Send a transaction into a leaderless Acrux slot from TypeScript. Runs in the bro
 ## Install
 
 ```bash
-npm install https://acrux.computer/downloads/acrux-sdk-0.1.2.tgz
+npm install ./acrux-sdk-0.1.4.tgz
 ```
 
-The SDK's contract, `@acrux/contract` 0.1.10, installs with it from https://acrux.computer/downloads/acrux-contract-0.1.10.tgz.
+The SDK archive includes `@acrux/contract` 0.1.38. The current gateway's validator metadata and external proposer slots are supported.
 
 ## Connect
 
@@ -50,7 +50,7 @@ const { id } = await acrux.send(tx, { n: 3, t: 2, signer: payer })
 
 With `t` of 2 or 3 the fee payer signs the transaction's public header, so `send` takes the fee payer as `signer`: a `Keypair`, or a function `(message: Uint8Array) => Uint8Array | Promise<Uint8Array>` such as a wallet's `signMessage`.
 
-Each fragment is submitted on its own, and one the gateway refuses is submitted once more. `send` returns as soon as `t` fragments are admitted, which is what the transaction needs to execute; follow its `id` from there. It throws only when fewer than `t` were admitted, and then the transaction never executes.
+The SDK sends every fragment and retries each missing or refused receipt once with identical bytes. It returns when the gateway acknowledges `t` distinct fragments. Follow the returned `id` to see whether the transaction finalized. If a submission throws `AcruxSubmissionError`, a receipt may have been lost after the gateway accepted the transaction. Look up `error.id` before signing a replacement payment.
 
 ## Follow a transaction
 
@@ -73,7 +73,7 @@ The callback receives each slot when it starts and again when it executes.
 
 ## Errors
 
-Every failure is an `AcruxError`, the contract's `ApiClientError`, whether the gateway refused the call or the SDK refused the input.
+Gateway submission errors carry the original transaction ID and target slot on `AcruxSubmissionError`, a subclass of `AcruxError`. A wallet may also throw its own signing error before submission.
 
 ```ts
 import { AcruxError } from '@acrux/sdk'
@@ -96,12 +96,15 @@ try {
 
 ## Fragment format
 
-`seal(bytes, header, headerSignature, t, receivers)` returns the `FragmentSubmission` objects `send` submits, and `open(fragments)` rebuilds the transaction from any `t` of them. `deriveHeader(bytes, targetSlot)` and `headerBytes(header)` give the public header and the bytes the fee payer signs. The wire layout is the one [`acrux-execution/src/threshold.rs`](../node/crates/acrux-execution/src/threshold.rs) decodes.
+`seal(bytes, header, headerSignature, t, receivers)` returns the `FragmentSubmission` objects `send` submits, and `open(fragments)` rebuilds the transaction from any `t` of them. `deriveHeader(bytes, targetSlot)` and `headerBytes(header)` give the public header and the bytes the fee payer signs. The wire layout is defined in the node README under [Threshold transaction wire](../node/README.md#threshold-transaction-wire).
 
 ## Develop
 
-```bash
-npm install
-npm test          # seal and open round trips, vectors from the Rust encoder
-npm run e2e       # a plain and a 2-of-3 transfer on a running Acrux Net
+```powershell
+npm.cmd install
+npm.cmd test          # seal and open round trips, vectors from the Rust encoder
+npm.cmd run e2e       # a plain and a 2-of-3 transfer on a running Acrux Net
+npm.cmd run pack:local
 ```
+
+`pack:local` builds and writes `backend/dist-pack/acrux-sdk-<version>.tgz`.

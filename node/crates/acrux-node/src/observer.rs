@@ -5,6 +5,29 @@ use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 use tokio::sync::{mpsc, oneshot, RwLock};
 
+#[derive(Default)]
+pub(crate) struct CblockCounter {
+    entries: BTreeSet<u64>,
+    floor: u64,
+    count: u64,
+}
+
+impl CblockCounter {
+    pub fn insert(&mut self, slot: u64) -> bool {
+        if slot < self.floor || !self.entries.insert(slot) { return false }
+        self.count += 1;
+        true
+    }
+    pub fn prune(&mut self, floor: u64) {
+        if floor <= self.floor { return }
+        self.floor = floor;
+        while self.entries.first().is_some_and(|s| *s < floor) { self.entries.pop_first(); }
+    }
+    pub fn count(&self) -> u64 { self.count }
+    pub fn contains(&self, slot: &u64) -> bool { self.entries.contains(slot) }
+    pub fn iter(&self) -> impl Iterator<Item=&u64> { self.entries.iter() }
+}
+
 pub struct Event {
     pub slot: Option<u64>,
     pub anchor: &'static str,
@@ -35,8 +58,8 @@ impl Observer {
     ) -> Self {
         let (sender, mut receiver) = mpsc::channel::<Message>(4096);
         tokio::spawn(async move {
-            let mut finalized = BTreeSet::new();
-            let mut skipped = BTreeSet::new();
+            let mut finalized = CblockCounter::default();
+            let mut skipped = CblockCounter::default();
             while let Some(message) = receiver.recv().await {
                 let (node, events, mut persist) = match message {
                     Message::Batch {
@@ -207,7 +230,10 @@ impl Observer {
                         event.data,
                     );
                 }
-                g.counters = json!({"slots":g.slots.keys().next_back().map_or(0,|s|s+1),"finalizedCblocks":g.counter_base.0+finalized.len() as u64,"skips":g.counter_base.1+skipped.len() as u64,"averageCommitSpreadUs":exchange.average_spread()});
+                let floor = g.finalized_cblock.unwrap_or(0).saturating_sub(crate::protocol::FOLLOWER_SLOTS / 4);
+                finalized.prune(floor);
+                skipped.prune(floor);
+                g.counters = json!({"slots":g.slots.keys().next_back().map_or(0,|s|s+1),"finalizedCblocks":g.counter_base.0+finalized.count(),"skips":g.counter_base.1+skipped.count(),"averageCommitSpreadUs":exchange.average_spread()});
                 // Member arrival reports can follow finalization by a few seconds.
                 // Keep their views through the reporting interval, then retain the updated disk copy.
                 let retained=if g.admission_from_slot.is_some(){256}else{64};

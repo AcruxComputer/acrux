@@ -23,6 +23,10 @@ services:
     container_name: acrux-net
     # The net's 50 ms slots come first when the host is busy; lab sandboxes take what is left.
     cpu_shares: 4096
+    # A runaway heap is killed and restarted in seconds (the chain continues) instead of
+    # starving the host.
+    mem_limit: 24g
+    memswap_limit: 24g
     environment:
       ACRUX_BIND: 0.0.0.0
       ACRUX_PEER_PORT: "${ACRUX_PEER_PORT:-4940}"
@@ -34,7 +38,7 @@ services:
       ACRUX_WS_PER_IP: "${ACRUX_WS_PER_IP:-8}"
       ACRUX_WS_MAX: "${ACRUX_WS_MAX:-200}"
       ACRUX_TRAFFIC_RATE: "${ACRUX_TRAFFIC_RATE:-50}"
-      ACRUX_IDENTITY_SEED: "${ACRUX_IDENTITY_SEED}"
+      ACRUX_IDENTITY_SEED: "${ACRUX_IDENTITY_SEED:?set the node identity seed}"
       ACRUX_KEEP_DAYS: "${ACRUX_KEEP_DAYS:-7}"
       ACRUX_KEEP_MAX: "${ACRUX_KEEP_MAX:-200000}"
       ACRUX_LOG_RPC: "${ACRUX_LOG_RPC:-}"
@@ -81,8 +85,10 @@ services:
       FAUCET_WINDOW_SECONDS: "${FAUCET_WINDOW_SECONDS:-86400}"
       LAB_RUNS_PER_IP_HOUR: "${LAB_RUNS_PER_IP_HOUR:-6}"
       LAB_QUEUE_MAX: "${LAB_QUEUE_MAX:-10}"
-      ACRUX_IDENTITY_SEED: "${ACRUX_IDENTITY_SEED}"
-    volumes: ["${ACRUX_GENESIS_FILE}:/app/chain/genesis/acrux-net.json:ro"]
+      ACRUX_GENESIS: /app/chain/genesis/acrux-net.json
+    user: node
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
 
   keeper:
@@ -91,10 +97,26 @@ services:
     build: { context: ../.., dockerfile: deploy/Dockerfile, target: api }
     container_name: acrux-keeper
     cpu_shares: 128
+    user: acrux-keeper
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     depends_on: { postgres: { condition: service_healthy } }
-    env_file: /etc/acrux/acrux.env
     environment:
       DATABASE_URL: "postgresql://acrux:${POSTGRES_PASSWORD}@postgres:5432/acrux"
+      SOLANA_RPC_URL: "${SOLANA_RPC_URL:-}"
+      ACRUX_MINT: "${ACRUX_MINT:-}"
+      LAUNCH_WALLET: "${LAUNCH_WALLET:-G9Hx9dH8tNCKdL1FogM2Qsy493Hp6SrG6re1hxkq5aD6}"
+      BUYBACK_LAUNCHPAD: "${BUYBACK_LAUNCHPAD:-launchlab}"
+      BUYBACK_POST_GRADUATION_BPS: "${BUYBACK_POST_GRADUATION_BPS:-2000}"
+      BUYBACK_INTERVAL_SECONDS: "${BUYBACK_INTERVAL_SECONDS:-600}"
+      BUYBACK_SOL_FLOOR_LAMPORTS: "${BUYBACK_SOL_FLOOR_LAMPORTS:-20000000}"
+      BUYBACK_SLIPPAGE_BPS: "${BUYBACK_SLIPPAGE_BPS:-300}"
+      BUYBACK_MIN_SWAP_LAMPORTS: "${BUYBACK_MIN_SWAP_LAMPORTS:-50000000}"
+      BUYBACK_DRY_RUN: "${BUYBACK_DRY_RUN:-false}"
+      JUPITER_API_KEY: "${JUPITER_API_KEY:-}"
+      BRIDGE_RELAYER_INTERVAL_SECONDS: "${BRIDGE_RELAYER_INTERVAL_SECONDS:-15}"
+      BRIDGE_RELAYER_MAX_SAVED_CBLOCKS_PER_CYCLE: "${BRIDGE_RELAYER_MAX_SAVED_CBLOCKS_PER_CYCLE:-512}"
+      BRIDGE_RELAYER_MAX_ACCOUNT_RETRY_WITHDRAWALS_PER_CYCLE: "${BRIDGE_RELAYER_MAX_ACCOUNT_RETRY_WITHDRAWALS_PER_CYCLE:-30}"
       LAUNCH_KEYPAIR_FILE: /etc/acrux/launch-keypair.json
       BRIDGE_PROGRAM_ID: "${BRIDGE_PROGRAM_ID:-}"
       GATEWAY_RPC_URL: http://net:4930
@@ -105,9 +127,16 @@ services:
       BRIDGE_RELAYER_MAX_RETRY_WITHDRAWALS_PER_CYCLE: "${BRIDGE_RELAYER_MAX_RETRY_WITHDRAWALS_PER_CYCLE:-10}"
     command: ["node", "api/scripts/start-service.mjs", "keeper"]
     volumes:
-      - "/etc/acrux/launch-keypair.json:/etc/acrux/launch-keypair.json:ro"
-      # The relayer's fee wallet folder: keypair.json there, mode 600.
-      - /etc/acrux/bridge-relayer:/etc/acrux/bridge-relayer:ro
+      - type: bind
+        source: /etc/acrux/launch-keypair.json
+        target: /etc/acrux/launch-keypair.json
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: /etc/acrux/bridge-relayer/keypair.json
+        target: /etc/acrux/bridge-relayer/keypair.json
+        read_only: true
+        bind: { create_host_path: false }
     restart: unless-stopped
 
   caddy:

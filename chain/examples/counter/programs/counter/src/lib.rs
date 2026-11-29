@@ -1,6 +1,6 @@
 use anchor_lang::prelude::*;
 
-declare_id!("Hpbw6Uu74xGoXNHyEGgJ5q59YYdZtEEnC3mwqonXBw84");
+declare_id!("7AgxEivsdfNYQ5vBA3HTRVCQNA4RgNcR32UCfsQSGykP");
 
 /// A counter anyone can create and increment: the Anchor program the stock toolchain deploys and
 /// tests against Acrux with only the provider's cluster changed.

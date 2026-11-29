@@ -1,7 +1,7 @@
 // R23: the provided pace check's 15-second warmup and 60-second measurement, with lanes active.
 // Usage from backend, after the coordinated release build: node node/scripts/lanes-pace-check.mjs
 // The twelve real hosted validators run normal default traffic. Only the empty Solana deposit
-// source is mocked; no tokens, native conversion or admission are involved.
+// source is mocked; no tokens, native conversion or admission are involved. No WSL access.
 // Owns TCP 5041..5044, QUIC 5062..5074 and one temporary node/target directory; all are cleaned.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'

@@ -75,7 +75,7 @@ const state = { program: program.toBase58(), wallet: signer.publicKey.toBase58()
 const matches = (row, where = {}) => Object.entries(where).every(([key, expected]) => {
   if (key === 'AND') return expected.every(condition => matches(row, condition))
   if (key === 'OR') return expected.some(condition => matches(row, condition))
-  if (key === 'NOT') return !(Array.isArray(expected) ? expected.every(condition => matches(row, condition)) : matches(row, expected))
+  if (key === 'NOT') return !(Array.isArray(expected) ? expected.some(condition => matches(row, condition)) : matches(row, expected))
   const value = row[key]
   if (expected !== null && typeof expected === 'object' && !(expected instanceof Date)) return Object.entries(expected).every(([operator, limit]) => {
     if (operator === 'startsWith') return value.startsWith(limit)
@@ -85,6 +85,7 @@ const matches = (row, where = {}) => Object.entries(where).every(([key, expected
     if (operator === 'gt') return value > limit
     if (operator === 'in') return limit.includes(value)
     if (operator === 'notIn') return !limit.includes(value)
+    if (operator === 'not' && typeof limit === 'object' && limit !== null) return !matches(row, { [key]: limit })
     if (operator === 'not') return value !== limit
     throw new Error(`Unsupported Prisma comparison ${operator}`)
   })
@@ -104,7 +105,14 @@ function rows(values, args = {}) {
   return args.select ? page.map(row => Object.fromEntries(Object.entries(args.select).filter(([, keep]) => keep).map(([key]) => [key, row[key]]))) : page
 }
 const sequenceOf = where => Number(where.program_sequence.sequence)
+const pendingRefunds = [{ program: program.toBase58(), sequence: 0n, signature: null, cblock: BigInt(oldProof.consensusSlot), epoch: 0n, attempts: 1, nextAttemptAt: new Date(Date.now() + 60_000), reason: null }]
+let retainedRefunds = 0
 const db = {
+  bridgeRefund: { findMany: async args => {
+    const found = rows(pendingRefunds, args)
+    if (args.select?.cblock) retainedRefunds += found.length
+    return found
+  } },
   bridgeRelayerState: {
     upsert: async ({ update }) => Object.assign(state, update),
     findUniqueOrThrow: async () => state,
@@ -245,5 +253,6 @@ for (let sequence = 0; sequence < firstNew; sequence++) {
   }
 }
 for (let sequence = firstNew + newLimit; sequence < withdrawalCount; sequence++) assert.equal(unpaid.has(sequence), false, 'Unselected neighboring proof entries must not be attempted or enqueued.')
+assert.equal(retainedRefunds, 1, 'Keep the pending refund proof until the scheduled retry.')
 assert.ok(logs.some(entry => entry.event === 'bridge_handed_on'))
 console.log('PASS cycle limits: hand-off first, 3 new withdrawals, 2 oldest due retries, shared-proof and signed-row budgets preserved')

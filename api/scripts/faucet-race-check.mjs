@@ -1,4 +1,4 @@
-// B2: parallel faucet requests are counted against each other, and the route is
+// B2 (build/review.md): parallel faucet requests are counted against each other, and the route is
 // limited. Starts a stand-in for the node's gateway on 5065 (each grant executes 1 s after it is
 // submitted, as on the live net) and the API in node mode on 5066 against DATABASE_URL from .env.
 // Usage, from backend/api: node scripts/faucet-race-check.mjs

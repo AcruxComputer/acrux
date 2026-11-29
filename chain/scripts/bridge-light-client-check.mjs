@@ -1,5 +1,5 @@
 // Road build 3, step 3: Acrux's cblocks certified by the light client on a local Solana validator.
-// Starts the validator with acrux_bridge and an Acrux net whose bridge rule starts at slot 0,
+// Starts the validator in WSL with acrux_bridge and an Acrux net whose bridge rule starts at slot 0,
 // seeds the light client with the validator set of the first finalized cblock, relays that cblock
 // (certified, and the next epoch's set handed on from its outbox), then relays a cblock of the next
 // epoch, certified by the set that was handed on. Stops both.
@@ -13,11 +13,12 @@ import { bridgeProgram, cblockProof, pdas, relay, seed } from './bridge-relay.mj
 
 const chain = resolve(import.meta.dirname, '..')
 const node = resolve(chain, '../node')
-const acrux = resolve(node, process.argv[2] ?? 'target/release/acrux')
+const acrux = resolve(node, process.argv[2] ?? 'target/release/acrux.exe')
 const program = 'EDm6HxGArNEgGfWRZwvj42f4euc9oPQWVUwUbkK3PEe5'
 if (!process.env.ACRUX_IDENTITY_SEED?.trim() || process.env.ACRUX_IDENTITY_SEED.trim() === '20261116') throw new Error('Set a private local-check ACRUX_IDENTITY_SEED before running a bridge check.')
 const epochSlots = 1536 // Short rule for a local hand-off within the check.
 const gateway = 'http://127.0.0.1:4930'
+const wsl = (p) => p.replace(/^([A-Za-z]):/, (_, d) => `/mnt/${d.toLowerCase()}`).replaceAll('\\', '/')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const rpc = async (url, method, params) => (await (await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()).result
 const up = async (url) => { for (let i = 0; i < 120; i++) { if ((await rpc(url, 'getSlot', []).catch(() => 0)) > 2) return; await sleep(1000) } throw new Error(`${url} did not start`) }
@@ -51,7 +52,7 @@ if (generated.status !== 0) throw new Error('Local bridge genesis generation fai
 const genesis = JSON.parse(readFileSync(genesisPath, 'utf8'))
 for (const entry of genesis.programs) entry.path = resolve(chain, entry.path)
 writeFileSync(genesisPath, JSON.stringify(genesis))
-const validator = spawn('bash', [join(chain, 'scripts/validator.sh'), state, '32', '--upgradeable-program', program, join(chain, 'target/deploy/acrux_bridge.so'), join(chain, 'keys/dev/local-authority.json')], { stdio: 'ignore' })
+const validator = spawn('wsl.exe', ['--exec', 'bash', wsl(join(chain, 'scripts/validator.sh')), wsl(state), '32', '--upgradeable-program', program, wsl(join(chain, 'target/deploy/acrux_bridge.so')), wsl(join(chain, 'keys/dev/local-authority.json'))], { stdio: 'ignore' })
 let net = spawn(acrux, ['net', 'up', '--genesis', genesisPath, '--store', join(store, 'net')], { cwd: node, env, stdio: 'ignore' })
 let ok = false
 try {
@@ -74,7 +75,7 @@ try {
   ok = first.certified && first.handedOn.includes(epoch + 1) && second.certified && second.epoch === epoch + 1
 } finally {
   await new Promise(resolve => { if (net.exitCode !== null) return resolve(); net.once('exit', resolve); net.kill() })
-  validator.kill('SIGTERM')
+  spawnSync('wsl.exe', ['--exec', 'kill', readFileSync(join(state, 'validator.pid'), 'utf8').trim()])
   await sleep(2000)
   rmSync(state, { recursive: true, force: true })
   rmSync(store, { recursive: true, force: true })

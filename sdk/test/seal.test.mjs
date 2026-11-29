@@ -9,6 +9,16 @@ const vector = name => JSON.parse(readFileSync(new URL(`./vectors/${name}.json`,
 const subsets = (items, size) => size === 0 ? [[]] : items.flatMap((item, i) => subsets(items.slice(i + 1), size - 1).map(rest => [item, ...rest]))
 const shard = fragment => fromBase64(fragment.fragment).subarray(17)
 
+test('a repeated delivery still opens when a second distinct share is available', () => {
+  const rust = vector('rust-2-of-3')
+  const [first, second] = rust.fragments
+  assert.deepEqual(open([first, first, second]), fromBase64(rust.plain.transaction))
+})
+
+test('an empty fragment set reports an SDK input error', () => {
+  assert.throws(() => open([]), error => error.code === 'INVALID_INPUT')
+})
+
 for (const [n, t] of [[2, 2], [3, 2], [3, 3]]) {
   const rust = vector(`rust-${t}-of-${n}`)
   const bytes = fromBase64(rust.plain.transaction)

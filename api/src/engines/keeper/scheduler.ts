@@ -19,6 +19,9 @@ export type SchedulerOptions = {
 
 export function createScheduler(tasks: readonly Task[], options: SchedulerOptions = {}) {
   const { backoffMs = 60_000, onError } = options
+  const health = Object.fromEntries(tasks.map(task => [task.name, {
+    lastSuccessAt: null as string | null, failedSince: null as string | null, consecutiveFailures: 0, retryAt: null as string | null,
+  }]))
   const lastRun = new Map<string, number>()
   const blockedUntil = new Map<string, number>()
 
@@ -28,10 +31,17 @@ export function createScheduler(tasks: readonly Task[], options: SchedulerOption
     try {
       await fn()
       blockedUntil.delete(name)
+      if (health[name]) Object.assign(health[name], { lastSuccessAt: new Date().toISOString(), failedSince: null, consecutiveFailures: 0, retryAt: null })
     } catch (e) {
       // A transaction may take longer than the backoff to settle; start the pause
       // when the failure is observed, not when this task began.
       blockedUntil.set(name, Math.max(now, Date.now()) + backoffMs)
+      const task = health[name]
+      if (task) {
+        task.failedSince ??= new Date().toISOString()
+        task.consecutiveFailures++
+        task.retryAt = new Date(blockedUntil.get(name)!).toISOString()
+      }
       onError?.(name, e)
     }
   }
@@ -40,12 +50,13 @@ export function createScheduler(tasks: readonly Task[], options: SchedulerOption
   async function tick(now = Date.now()) {
     for (const task of tasks) {
       if (now - (lastRun.get(task.name) ?? -Infinity) < task.everyMs) continue
+      if ((blockedUntil.get(task.name) ?? 0) > now) continue
       lastRun.set(task.name, now)
       await safely(task.name, () => task.run(now), now)
     }
   }
 
-  return { tick, safely }
+  return { tick, safely, health }
 }
 
 /** A stable offset within `intervalMs` for one item, so per-item work spreads out. */

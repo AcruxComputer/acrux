@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { PrismaClient, BuybackCycle } from '@prisma/client'
 import { ComputeBudgetProgram, TransactionMessage, VersionedTransaction, type Connection, type Keypair } from '@solana/web3.js'
 import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, createBurnInstruction, getAssociatedTokenAddressSync, unpackMint } from '@solana/spl-token'
-import { createJournal } from '../engines/keeper/journal.js'
+import { createJournal, type KeeperTxRow } from '../engines/keeper/journal.js'
 import { prismaKeeperStore } from '../engines/keeper/prisma-store.js'
 import { buildUnsignedV0, wireSize, type UnsignedBuild } from '../engines/tx/server/build.js'
 import { loadLookupTables } from '../engines/tx/server/lookup-tables.js'
@@ -39,16 +39,31 @@ export function createBuybackService(options: BuybackOptions) {
   const launchpad = options.launchpad ?? (config.launchpad === 'launchlab' ? createLaunchlabAdapter(connection) : createPumpfunAdapter(connection))
   const swapper = options.swapper ?? createBuybackSwapper(config.jupiterApiKey)
   const store = prismaKeeperStore(db)
-  const journal = createJournal({ connection, store, signer, isLeader })
+  const journal = createJournal({ connection, store, signer, isLeader, commitment: 'finalized' })
   const own = () => { if (!isLeader()) throw new Error('KEEPER_NOT_LEADER') }
   const actionKey = (cycle: BuybackCycle, action: string) => `buyback:${cycle.id}:${action}`
   const burn = (amount: bigint, input: ClaimInput) => createBurnInstruction(getAssociatedTokenAddressSync(input.mint, input.wallet, false, input.tokenProgram), input.mint, input.wallet, amount, [], input.tokenProgram)
 
+  async function waitForReceipt(row: KeeperTxRow): Promise<never> {
+    // An older release could mark an attempt terminal on a fork that never finalized.
+    const status = (await connection.getSignatureStatuses([row.signature], { searchTransactionHistory: true })).value[0]
+    if (!status) {
+      own()
+      await db.keeperTransaction.updateMany({ where: { key: row.key, signature: row.signature, state: row.state }, data: { state: 'signed', error: null } })
+    }
+    throw new Error('Waiting for the finalized buyback attempt receipt.')
+  }
+
   async function transaction(key: string): Promise<BuybackReceipt> {
     const journaled = await store.get(key)
     if (journaled?.state !== 'confirmed') throw new Error('Buyback transaction is not confirmed.')
-    const raw = await readTransaction(connectionRpc(connection), journaled.signature)
-    if (!raw) throw new Error('Confirmed buyback transaction is not available yet.')
+    const raw = await readTransaction(connectionRpc(connection), journaled.signature, 'finalized')
+    if (!raw) return waitForReceipt(journaled)
+    if ((raw as { meta?: { err?: unknown } }).meta?.err) {
+      own()
+      await db.keeperTransaction.updateMany({ where: { key, signature: journaled.signature, state: 'confirmed' }, data: { state: 'failed' } })
+      throw new Error('The buyback transaction failed at finality.')
+    }
     return readBuybackReceipt(raw, journaled.signature, config.wallet.toBase58())
   }
 
@@ -153,6 +168,22 @@ export function createBuybackService(options: BuybackOptions) {
     log({ event: 'buyback_dry_run', action: 'claim_swap_burn', wireBytes: Number.isFinite(combinedBytes) ? combinedBytes : '>1232', fitsPacket: combinedBytes <= 1232, packetLimit: 1232, burnAmount: burnAmount.toString() })
   }
 
+  async function recoverAction(key: string) {
+    const previous = await store.get(key)
+    if (previous?.state !== 'failed') return previous
+    const receipt = await connection.getTransaction(previous.signature, { commitment: 'finalized', maxSupportedTransactionVersion: 0 })
+    if (!receipt?.meta) return waitForReceipt(previous)
+    own()
+    const where = { key, signature: previous.signature, state: 'failed' }
+    if (receipt.meta.err) {
+      // Keep its signature and bytes immutable. An interrupted retry can reuse the now-free logical key.
+      await db.keeperTransaction.updateMany({ where, data: { key: key + ':failed:' + previous.signature } })
+    } else {
+      await db.keeperTransaction.updateMany({ where, data: { state: 'confirmed', error: null } })
+    }
+    return store.get(key)
+  }
+
   async function runCycle() {
     if (!config.mint) return // In particular, do not ask RPC whether the mint exists.
     own()
@@ -169,7 +200,7 @@ export function createBuybackService(options: BuybackOptions) {
     }
     if (cycle.state === 'claim') {
       const key = actionKey(cycle, 'claim')
-      const existing = await store.get(key)
+      const existing = await recoverAction(key)
       const plan = !existing || existing.state === 'failed' || existing.state === 'expired' ? await launchpad.claimPlan(input) : { instructions: [] }
       if (existing?.state === 'signed' || existing?.state === 'confirmed' || plan.instructions.length) {
         const prepared = plan.instructions.length ? await preparedWithFloor(plan) : undefined
@@ -190,7 +221,7 @@ export function createBuybackService(options: BuybackOptions) {
     }
     if (cycle.state === 'swap') {
       const key = actionKey(cycle, 'swap')
-      const existing = await store.get(key)
+      const existing = await recoverAction(key)
       let prepared: Awaited<ReturnType<typeof prepareSwap>> | undefined
       if (!existing || existing.state === 'expired' || existing.state === 'failed') {
         if (!cycle.swapLamports) throw new Error('Swap is missing its reserved claim budget.')
@@ -209,7 +240,7 @@ export function createBuybackService(options: BuybackOptions) {
       const amount = BigInt(cycle.claimBurnAmount.toString()) + BigInt(cycle.boughtAmount?.toString() ?? '0')
       if (amount <= 0n || amount > U64_MAX) throw new Error('Burn is missing a valid delivered amount.')
       const key = actionKey(cycle, 'burn')
-      const existing = await store.get(key)
+      const existing = await recoverAction(key)
       const instructions = [burn(amount, input)]
       const prepared = !existing || existing.state === 'expired' || existing.state === 'failed' ? await preparedWithFloor({ instructions }) : undefined
       if (await journal.execute(key, () => instructions, prepared) !== 'confirmed') throw new Error('Burn is awaiting confirmation.')
