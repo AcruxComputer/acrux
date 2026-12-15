@@ -33,6 +33,8 @@ pub struct Executed {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct RpcMetadata {
+    #[serde(default)]
+    pub loaded_addresses: solana_sdk::message::v0::LoadedAddresses,
     pub error: Option<Value>,
     pub inner_instructions: Option<Value>,
 }
@@ -111,8 +113,15 @@ impl SolanaIndex {
 
     pub fn record(&mut self, signature: String, executed: Executed) {
         let Ok(tx) = bincode::deserialize::<VersionedTransaction>(&executed.bytes) else { return };
-        for key in tx.message.static_account_keys() {
+        let retry = self.transactions.get(&signature)
+            .is_some_and(|prior| prior.metadata.error == Some(json!("InsufficientFundsForFee")));
+        if retry {
+            self.by_slot.retain(|(_, sig)| sig != &signature);
+        }
+        let loaded = &executed.metadata.loaded_addresses;
+        for key in tx.message.static_account_keys().iter().chain(&loaded.writable).chain(&loaded.readonly) {
             let list = self.by_address.entry(key.to_string()).or_default();
+            if retry { list.retain(|(_, sig)| sig != &signature); }
             list.push_back((executed.slot, signature.clone()));
             if list.len() > PER_ADDRESS {
                 list.pop_front();
@@ -184,6 +193,9 @@ pub fn transaction_json(executed: &Executed, encoding: &str) -> Value {
         solana_sdk::message::VersionedMessage::Legacy(_) => json!("legacy"),
         solana_sdk::message::VersionedMessage::V0(_) => json!(0),
     };
+    let loaded = &executed.metadata.loaded_addresses;
+    let static_keys = tx.message.static_account_keys();
+    let keys: Vec<_> = static_keys.iter().chain(&loaded.writable).chain(&loaded.readonly).copied().collect();
     let mut inner = executed.metadata.inner_instructions.clone().unwrap_or(Value::Null);
     if encoding == "jsonParsed" {
         for group in inner.as_array_mut().into_iter().flatten() {
@@ -192,27 +204,26 @@ pub fn transaction_json(executed: &Executed, encoding: &str) -> Value {
                 let Ok(accounts) = serde_json::from_value::<Vec<u8>>(ix["accounts"].clone()) else { continue };
                 let Some(data) = ix["data"].as_str().and_then(|text| bs58::decode(text).into_vec().ok()) else { continue };
                 let height = ix["stackHeight"].clone();
-                *ix = parsed_instruction(tx.message.static_account_keys(), &solana_sdk::instruction::CompiledInstruction { program_id_index:index, accounts, data });
+                *ix = parsed_instruction(&keys, &solana_sdk::instruction::CompiledInstruction { program_id_index:index, accounts, data });
                 ix["stackHeight"] = height;
             }
         }
     }
-    let transaction = match encoding {
+    let mut transaction = match encoding {
         "base64" => json!([B64.encode(&executed.bytes), "base64"]),
         "base58" => json!([bs58::encode(&executed.bytes).into_string(), "base58"]),
         "jsonParsed" => {
-            let keys = tx.message.static_account_keys();
             json!({
                 "signatures": tx.signatures.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
                 "message": {
                     "accountKeys": keys.iter().enumerate().map(|(i, k)| json!({
                         "pubkey": k.to_string(),
                         "signer": tx.message.is_signer(i),
-                        "writable": tx.message.is_maybe_writable(i, None),
-                        "source": "transaction",
+                        "writable": if i < static_keys.len() { tx.message.is_maybe_writable(i, None) } else { i < static_keys.len() + loaded.writable.len() },
+                        "source": if i < static_keys.len() { "transaction" } else { "lookupTable" },
                     })).collect::<Vec<_>>(),
                     "recentBlockhash": tx.message.recent_blockhash().to_string(),
-                    "instructions": tx.message.instructions().iter().map(|ix| parsed_instruction(keys, ix)).collect::<Vec<_>>(),
+                    "instructions": tx.message.instructions().iter().map(|ix| parsed_instruction(&keys, ix)).collect::<Vec<_>>(),
                 },
             })
         }
@@ -238,6 +249,14 @@ pub fn transaction_json(executed: &Executed, encoding: &str) -> Value {
             })
         }
     };
+    if transaction.is_object() {
+        if let Some(lookups) = tx.message.address_table_lookups() {
+            transaction["message"]["addressTableLookups"] = json!(lookups.iter().map(|lookup| json!({
+                "accountKey": lookup.account_key.to_string(), "writableIndexes": lookup.writable_indexes,
+                "readonlyIndexes": lookup.readonly_indexes,
+            })).collect::<Vec<_>>());
+        }
+    }
     json!({
         "slot": executed.slot,
         "blockTime": executed.time,
@@ -254,7 +273,8 @@ pub fn transaction_json(executed: &Executed, encoding: &str) -> Value {
             "preTokenBalances": executed.pre_tokens.iter().map(TokenBalance::json).collect::<Vec<_>>(),
             "postTokenBalances": executed.post_tokens.iter().map(TokenBalance::json).collect::<Vec<_>>(),
             "rewards": [],
-            "loadedAddresses": {"writable": [], "readonly": []},
+            "loadedAddresses": {"writable": loaded.writable.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "readonly": loaded.readonly.iter().map(ToString::to_string).collect::<Vec<_>>()},
             "computeUnitsConsumed": executed.units,
         },
     })

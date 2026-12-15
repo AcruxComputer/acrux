@@ -165,6 +165,8 @@ pub struct Configuration {
     pub seed: u64,
     pub track_capacity_cu: u64,
     pub inclusion_fee: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conformance_from_slot: Option<u64>,
     pub base_fee: u64,
     pub reserve: u64,
     pub fragment_expiry_slots: u64,
@@ -205,6 +207,7 @@ impl Default for Configuration {
             seed: 20261116,
             track_capacity_cu: 2_000_000,
             inclusion_fee: 1000,
+            conformance_from_slot: None,
             base_fee: 5000,
             reserve: 1_000_000,
             fragment_expiry_slots: 8,
@@ -237,7 +240,21 @@ mod vote_tests {
     use crate::{crypto, genesis::BridgeConfig};
 
     fn rule(chain_id: &str) -> BridgeConfig {
-        BridgeConfig { program: solana_sdk::pubkey::Pubkey::new_unique(), from_slot: 400, epoch_slots: 432_000, chain_id: chain_id.into(), min_withdrawal: Default::default(), native_from_slot: None, native_mint: None, native_scale: None, stake_from_slot: None, genesis_stake_lamports: None, fee_burn_from_slot: None, admission_from_slot: None, lanes_from_slot:None, native_mint_from_slot:None, genesis_step_from_slot: None, rules_from_slot: None, credit_refund_from_slot: None }
+        BridgeConfig { program: solana_sdk::pubkey::Pubkey::new_unique(), from_slot: 400, epoch_slots: 432_000, chain_id: chain_id.into(), min_withdrawal: Default::default(), native_from_slot: None, native_mint: None, native_scale: None, stake_from_slot: None, genesis_stake_lamports: None, fee_burn_from_slot: None, admission_from_slot: None, lanes_from_slot:None, native_mint_from_slot:None, genesis_step_from_slot: None, rules_from_slot: None, credit_refund_from_slot: None, conformance_from_slot: None, priority_burn_from_slot: None }
+    }
+
+    #[test]
+    fn conformance_activation_requires_a_bridge_epoch_boundary() {
+        let mut bridge = rule("chain-a");
+        assert_eq!(bridge.conformance_activation().unwrap(), None);
+        for slot in [0, bridge.epoch_slots + 1] {
+            bridge.conformance_from_slot = Some(slot);
+            assert!(bridge.conformance_activation().is_err());
+        }
+        bridge.conformance_from_slot = Some(bridge.epoch_slots);
+        assert_eq!(bridge.conformance_activation().unwrap(), Some(bridge.epoch_slots));
+        bridge.epoch_slots = 0;
+        assert!(bridge.conformance_activation().is_err());
     }
 
     #[test]

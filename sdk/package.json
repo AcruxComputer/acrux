@@ -1,6 +1,6 @@
 {
   "name": "@acrux/sdk",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "type": "module",
   "sideEffects": false,
@@ -23,7 +23,7 @@
     "pack:local": "node scripts/pack.mjs"
   },
   "dependencies": {
-    "@acrux/contract": "file:../dist-pack/acrux-contract-0.1.38.tgz",
+    "@acrux/contract": "file:../dist-pack/acrux-contract-0.1.39.tgz",
     "@noble/ciphers": "2.4.0",
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0"
@@ -34,8 +34,8 @@
     "@solana/spl-token": "0.4.14",
     "@solana/web3.js": "1.99.0",
     "@types/node": "^22.0.0",
-    "typescript": "^5.9.3",
-    "bigint-buffer": "file:../dist-pack/acrux-bigint-buffer-js-1.1.5.tgz"
+    "bigint-buffer": "file:../dist-pack/acrux-bigint-buffer-js-1.1.5.tgz",
+    "typescript": "^5.9.3"
   },
   "bundleDependencies": [
     "@acrux/contract"

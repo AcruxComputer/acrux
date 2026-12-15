@@ -28,11 +28,11 @@ const firstSlot = epoch => epoch * epochSlots
 const clockStart = Date.now() - 150_000
 const at = seconds => new Date(clockStart + seconds * 1000).toISOString()
 const nodeEpochs = [
-  { epoch: runningEpoch, firstSlot: firstSlot(runningEpoch), lastSlot: firstSlot(runningEpoch) + epochSlots - 1, startedAt: clockStart + 120_000, endedAt: null, closed: false, baseFeeBurnedLamports: '750', feeBurnAmountBaseUnits: null, remainderLamports: null },
+  { epoch: runningEpoch, firstSlot: firstSlot(runningEpoch), lastSlot: firstSlot(runningEpoch) + epochSlots - 1, startedAt: clockStart + 120_000, endedAt: null, closed: false, baseFeeBurnedLamports: '750', priorityFeeBurnedLamports: '10000', burnedLamports: '10750', feeBurnAmountBaseUnits: null, remainderLamports: null },
   { epoch: secondEpoch, firstSlot: firstSlot(secondEpoch), lastSlot: firstSlot(secondEpoch) + epochSlots - 1, startedAt: clockStart + 60_000, endedAt: clockStart + 120_000, closed: true, baseFeeBurnedLamports: '1999', feeBurnAmountBaseUnits: '2', remainderLamports: '0' },
   { epoch: firstEpoch, firstSlot: firstSlot(firstEpoch), lastSlot: firstSlot(firstEpoch) + epochSlots - 1, startedAt: clockStart, endedAt: clockStart + 60_000, closed: true, baseFeeBurnedLamports: '1001', feeBurnAmountBaseUnits: '1', remainderLamports: '1' },
 ]
-const nodePage = { program: programName, mint: mintName, nativeFromSlot: firstSlot(firstEpoch), epochSlots, items: nodeEpochs, nextCursor: null, feeBurnedBaseUnits: '3' }
+const nodePage = { program: programName, mint: mintName, nativeFromSlot: firstSlot(firstEpoch), epochSlots, items: nodeEpochs, nextCursor: null, feeBurnedBaseUnits: '3', baseFeeBurnedLamports: '3750', priorityFeeBurnedLamports: '10000', burnedLamports: '13750' }
 const u64 = value => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); return bytes }
 const pda = (...seeds) => PublicKey.findProgramAddressSync(seeds, program)[0]
 const coder = new BorshInstructionCoder(ACRUX_BRIDGE_IDL)
@@ -114,7 +114,7 @@ try {
   assert.equal(first.mint, mintName)
   assert.equal(first.mintSupply.amount, '1000000000')
   assert.equal(first.mintSupply.decimals, 6)
-  assert.deepEqual(first.totals, { baseFeeBurnBaseUnits: '1', buybackBurnBaseUnits: '300' }, 'Pending FeeBurns must not count as burns already executed on Solana.')
+  assert.deepEqual(first.totals, { baseFeeBurnBaseUnits: '1', buybackBurnBaseUnits: '300', baseFeeBurnedLamports: '3750', priorityFeeBurnedLamports: '10000', burnedLamports: '13750' }, 'Pending FeeBurns must not count as burns already executed on Solana.')
   const firstClosed = epoch(first, firstEpoch), secondClosed = epoch(first, secondEpoch), running = epoch(first, runningEpoch)
   assert.equal(firstClosed.baseFeeBurnedLamports, '1001')
   assert.equal(firstClosed.feeBurnAmountBaseUnits, '1')
@@ -129,7 +129,11 @@ try {
     assert.equal(closed.mintSupplyAtEnd.decimals, 6)
   }
   assert.equal(running.closed, false)
+  assert.equal(firstClosed.burnedLamports, '1001')
+  assert.equal(firstClosed.priorityFeeBurnedLamports, '0')
   assert.equal(running.baseFeeBurnedLamports, '750')
+  assert.equal(running.priorityFeeBurnedLamports, '10000')
+  assert.equal(running.burnedLamports, '10750')
   assert.equal(running.feeBurnAmountBaseUnits, null)
   assert.deepEqual(running.solanaBurn, { signature: null, state: 'not_yet_due' })
   assert.equal(running.buybackBurnBaseUnits, '0')

@@ -741,7 +741,8 @@ impl Votor {
                 let target = notar.get(&block.id.hash).copied().unwrap_or(0);
                 let safe_notar_fallback = self.threshold(slot, target, 40)
                     || (self.threshold(slot, skip + target, 60) && self.threshold(slot, target, 20));
-                if self.initial.contains_key(&slot)
+                if self.initial.get(&slot).is_some_and(|vote|
+                    vote.kind != VoteKind::Notar || vote.hash != Some(block.id.hash))
                     && !self.final_votes.contains_key(&slot)
                     && !self.fallback.contains_key(&(slot, Some(block.id.hash)))
                     && self.chain_known(block.id)
@@ -925,7 +926,7 @@ mod tests {
         assert!(v.fallback.contains_key(&(0, Some(b.hash))));
         v.receive(Message::Vote(vote(3, a, VoteKind::Notar)))
             .unwrap();
-        assert!(v.fallback.contains_key(&(0, Some(a.hash))));
+        assert!(!v.fallback.contains_key(&(0, Some(a.hash))));
         assert!(v.fallback.contains_key(&(0, None)));
         assert_eq!(v.initial[&0].hash, Some(a.hash));
         assert!(v
@@ -980,6 +981,26 @@ mod tests {
             }
         }
         assert!(v.ready_parent(52) == Some(Some(a)));
+    }
+
+    #[test]
+    fn sequential_sixty_percent_notar_votes_finalize_on_the_slow_path() {
+        let mut v = machine();
+        let block = id(0, 1);
+        let mut actions = v.local_block(Block { id: block, parent: None }).unwrap();
+        for validator in 1..3 {
+            actions.extend(v.receive(Message::Vote(vote(validator, block, VoteKind::Notar))).unwrap());
+        }
+        assert!(!actions.contains(&Action::SendVote(vote(0, block, VoteKind::NotarFallback))));
+        assert!(!v.bad_slot(0));
+        assert!(actions.contains(&Action::SendVote(vote(0, block, VoteKind::Finalize))));
+        assert_eq!(v.finalized(), None);
+        for validator in 1..3 {
+            actions.extend(v.receive(Message::Vote(vote(validator, block, VoteKind::Finalize))).unwrap());
+        }
+        assert!(actions.iter().any(|action| matches!(action,
+            Action::SendCertificate(c) if c.kind == CertificateKind::Finalization && c.hash == Some(block.hash))));
+        assert_eq!(v.finalized(), Some(block));
     }
 
     #[test]

@@ -218,6 +218,9 @@ enum LabCommand {
 #[derive(Subcommand)]
 enum NetCommand {
     Up {
+        /// Local conformance activation when genesis has no conformance slot.
+        #[arg(long, env = "ACRUX_CONFORMANCE_FROM_SLOT")]
+        conformance_from_slot: Option<u64>,
         #[arg(long, env = "ACRUX_GATEWAY_PORT", default_value_t = 4930)]
         gateway_port: u16,
         #[arg(long, env = "ACRUX_WS_PORT", default_value_t = 4931)]
@@ -318,6 +321,7 @@ async fn run() -> anyhow::Result<()> {
         Command::Net {
             command:
                 NetCommand::Up {
+                    conformance_from_slot,
                     gateway_port,
                     ws_port,
                     base_port,
@@ -341,6 +345,7 @@ async fn run() -> anyhow::Result<()> {
                 eprintln!("the saved state is set aside as {}", aside.display());
             }
             Configuration {
+            conformance_from_slot,
             gateway_port,
             websocket_port: ws_port,
             base_port,

@@ -146,6 +146,10 @@ pub struct BridgeConfig {
     /// Return every skipped Solana deposit from this bridge-epoch boundary.
     #[serde(default)]
     pub credit_refund_from_slot: Option<u64>,
+    #[serde(default)]
+    pub conformance_from_slot: Option<u64>,
+    #[serde(default)]
+    pub priority_burn_from_slot: Option<u64>,
 }
 impl BridgeConfig {
     pub fn chain_tag(&self) -> [u8; 32] { crate::crypto::hash(self.chain_id.as_bytes()) }
@@ -212,6 +216,18 @@ impl BridgeConfig {
             "creditRefundFromSlot must be a bridge epoch boundary at or after fromSlot");
         Ok(Some(slot))
     }
+    pub fn conformance_activation(&self) -> Result<Option<u64>> {
+        let Some(slot) = self.conformance_from_slot else { return Ok(None) };
+        ensure!(self.epoch_slots > 0 && slot % self.epoch_slots == 0 && slot >= self.from_slot,
+            "conformanceFromSlot must be a bridge epoch boundary at or after fromSlot");
+        Ok(Some(slot))
+    }
+    pub fn priority_burn_activation(&self) -> Result<Option<u64>> {
+        let Some(slot) = self.priority_burn_from_slot else { return Ok(None) };
+        ensure!(self.epoch_slots > 0 && slot % self.epoch_slots == 0 && slot >= self.from_slot,
+            "priorityBurnFromSlot must be a bridge epoch boundary at or after fromSlot");
+        Ok(Some(slot))
+    }
     pub fn fee_burn_activation(&self) -> Result<Option<crate::execution::FeeBurnConfig>> {
         let Some(slot) = self.fee_burn_from_slot else { return Ok(None) };
         let native = self.native_cutover()?.context("bridge feeBurnFromSlot requires nativeFromSlot, nativeMint and nativeScale")?;
@@ -272,6 +288,8 @@ fn bridge(chain: &Path) -> Result<Option<BridgeConfig>> {
     config.genesis_step_activation()?;
     config.rules_activation()?;
     config.credit_refund_activation()?;
+    config.conformance_activation()?;
+    config.priority_burn_activation()?;
     ensure!(config.native_mint_from_slot.is_none_or(|slot| slot >= config.from_slot), "nativeMintFromSlot must be at or after fromSlot");
     Ok(Some(config))
 }

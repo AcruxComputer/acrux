@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join } from 'node:path'
 import { Connection, Keypair } from '@solana/web3.js'
 import { chainDir, devKeypair } from '../scripts/dev-keys.mjs'
+import { bridgeFixtures } from './bridge-fixtures.mjs'
 import { RPC_URL } from '../scripts/registry.mjs'
 
 const wslPath = (p) => p.replace(/^([A-Za-z]):/, (_, d) => `/mnt/${d.toLowerCase()}`).replaceAll('\\', '/')
@@ -18,7 +19,8 @@ async function suite(files, withGenesis) {
   const payer = join(state, 'local-authority.json')
   writeFileSync(payer, JSON.stringify(Array.from(devKeypair('local-authority').secretKey)))
   mkdirSync(accounts, { recursive: true })
-  for (const a of withGenesis ? genesis.accounts : []) {
+  const fixtures = files.some(file => file.endsWith('acrux_bridge.test.mjs')) ? bridgeFixtures() : []
+  for (const a of [...(withGenesis ? genesis.accounts : []), ...fixtures]) {
     writeFileSync(join(accounts, `${a.address}.json`), JSON.stringify({
       pubkey: a.address,
       account: { lamports: a.lamports, data: [a.data, 'base64'], owner: a.owner, executable: a.executable, rentEpoch: 0 },
@@ -42,7 +44,8 @@ async function suite(files, withGenesis) {
         const keyFile = join(state, 'ledger', 'validator-keypair.json')
         if (!existsSync(keyFile)) throw new Error(`The RPC port is already serving another validator: ${RPC_URL}`)
         const expected = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(keyFile, 'utf8'))))
-        if ((await connection.getIdentity()).identity !== expected.publicKey.toBase58()) {
+        const identity = (await connection._rpcRequest('getIdentity', [])).result?.identity
+        if (identity !== expected.publicKey.toBase58()) {
           throw new Error(`Unexpected validator identity at ${RPC_URL}`)
         }
         break

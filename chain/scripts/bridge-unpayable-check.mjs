@@ -121,7 +121,7 @@ if (await acrux.getBalance(user.publicKey, 'confirmed') === 0) {
 const before = (await tokenAccount(acrux, acruxSource))?.amount ?? 0n
 const sequence = (await onSolana.account.bridge.fetch(bridge)).deposits
 const deposit = await onSolana.methods.deposit(new anchor.BN((amount * 2n).toString()), user.publicKey).accountsStrict({
-  depositor: user.publicKey, bridge, mint, allowed: allowed(mint), source,
+  depositor: user.publicKey, bridge, mint, ceiling: pda(Buffer.from('ceiling'), mint.toBuffer()), allowed: allowed(mint), source,
   vault: pda(Buffer.from('vault'), mint.toBuffer()), record: pda(Buffer.from('deposit'), u64(sequence)),
   tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
   eventAuthority: pda(Buffer.from('__event_authority')), program: programId,

@@ -1,6 +1,6 @@
 [package]
 name = "acrux-execution"
-version = "0.4.38"
+version = "0.4.39"
 edition = "2021"
 description = "Algorithm 4 selection, SVM execution with fees and state hashes, and threshold transactions."
 
@@ -18,6 +18,8 @@ reed-solomon-erasure = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+solana-compute-budget = { workspace = true }
+solana-compute-budget-instruction = { workspace = true }
 solana-sdk = { workspace = true }
 acrux-crypto = { path = "../acrux-crypto" }
 acrux-schedule = { path = "../acrux-schedule" }

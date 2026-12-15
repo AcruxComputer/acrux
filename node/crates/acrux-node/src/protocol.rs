@@ -734,6 +734,7 @@ impl Network {
             let mut state = gateway.write().await;
             state.bridge_archive = Some(archive.store.clone());
             state.archived_withdrawals = archive.withdrawals.clone();
+            state.upgrade_cblocks = archive.upgrade_cblocks.clone();
             state.archived_refunds = archive.refunds.clone();
             state.epoch_cblock_proofs = archive.epochs.clone();
             state.bridge_program = genesis.as_ref().and_then(|g| g.bridge.as_ref()).map(|rule| rule.program.to_string());
@@ -834,6 +835,8 @@ impl Network {
                         if let Some(native) = bridge.native_cutover()? { executor.set_native_cutover(native); } if let Some(slot) = bridge.native_mint_from_slot { executor.set_native_mint_from(slot); } if let Some(slot) = bridge.genesis_step_from_slot { executor.set_genesis_step_from(slot); } if let Some(slot) = bridge.rules_from_slot { executor.set_rules_from(slot); }
                         if let Some(fee_burn) = bridge.fee_burn_activation()? { executor.set_fee_burn_config(fee_burn); }
                         if let Some(slot) = bridge.credit_refund_activation()? { executor.set_credit_refund_from(slot); }
+                        if let Some(slot) = bridge.conformance_activation()? { executor.set_conformance_from(slot); }
+                        if let Some(slot) = bridge.priority_burn_activation()? { executor.set_priority_burn_from(slot); }
                         if let Some(admission)=bridge.admission_config(&admission_genesis)? {executor.set_admission_config(admission);}
                         if let Some((from_slot, genesis_stake_lamports)) = bridge.stake_activation()? {
                             executor.set_stake_config(crate::execution::StakeConfig { from_slot, epoch_slots: bridge.epoch_slots, genesis_stake_lamports, identities: identities.iter().map(|identity| identity.parse()).collect::<std::result::Result<Vec<_>, _>>()? });
@@ -852,6 +855,8 @@ impl Network {
                         if let Some(native) = bridge.native_cutover()? { executor.set_native_cutover(native); } if let Some(slot) = bridge.native_mint_from_slot { executor.set_native_mint_from(slot); } if let Some(slot) = bridge.genesis_step_from_slot { executor.set_genesis_step_from(slot); } if let Some(slot) = bridge.rules_from_slot { executor.set_rules_from(slot); }
                         if let Some(fee_burn) = bridge.fee_burn_activation()? { executor.set_fee_burn_config(fee_burn); }
                         if let Some(slot) = bridge.credit_refund_activation()? { executor.set_credit_refund_from(slot); }
+                        if let Some(slot) = bridge.conformance_activation()? { executor.set_conformance_from(slot); }
+                        if let Some(slot) = bridge.priority_burn_activation()? { executor.set_priority_burn_from(slot); }
                         if let Some(admission)=bridge.admission_config(&admission_genesis)? {executor.set_admission_config(admission);}
                         if let Some((from_slot, genesis_stake_lamports)) = bridge.stake_activation()? {
                             executor.set_stake_config(crate::execution::StakeConfig { from_slot, epoch_slots: bridge.epoch_slots, genesis_stake_lamports, identities: identities.iter().map(|identity| identity.parse()).collect::<std::result::Result<Vec<_>, _>>()? });
@@ -861,7 +866,7 @@ impl Network {
                         reserve_lamports: config.reserve,
                         inclusion_lamports: config.inclusion_fee,
                         base_fee_per_signature: config.base_fee,
-                        base_burn_bps: crate::execution::Fees::default().base_burn_bps,
+                        ..crate::execution::Fees::default()
                     })?;
                     executor.set_track_capacity(config.track_capacity_cu)?;
                     for (address, account) in genesis.iter().flat_map(|g| g.accounts.iter()) {
@@ -870,6 +875,9 @@ impl Network {
                     executor
                 }
             };
+            if genesis.as_ref().and_then(|g| g.bridge.as_ref()).and_then(|rule| rule.conformance_from_slot).is_none() {
+                if let Some(slot) = config.conformance_from_slot { executor.set_conformance_from(slot); }
+            }
             // Node zero's canonical execution supplies the local read model; the other
             // validators and followers need only the unchanged account state.
             if id==0 && earnings.is_some() {executor.set_earnings(proposer_config.epoch_slots,saved_earnings.clone())?;}
@@ -964,7 +972,9 @@ impl Network {
             .chain(genesis.iter().map(|g| g.faucet.pubkey().to_string()))
             .collect::<BTreeSet<_>>();
         if let (Some(block),Some(burns)) = (resumed,gateway.read().await.fee_burns.clone()) {
-            burns.observe_saved(block.slot,nodes[0].executor.as_ref().unwrap().fee_burn_snapshot_at(&nodes[0].genesis)?)?;
+            let executor = nodes[0].executor.as_ref().unwrap();
+            burns.observe_saved(block.slot,executor.fee_burn_snapshot_at(&nodes[0].genesis)?,
+                executor.priority_burn_activation_at(&nodes[0].genesis,block.slot * 4 + 3)?)?;
         }
         let state_writer = match state_store {
             Some(store) => Some(crate::state::spawn_writer(store, saved.as_ref().map(|_| nodes[0].genesis.clone()), resumed.map_or(0, |block| block.slot))?),
@@ -1114,7 +1124,7 @@ impl Network {
         })).collect::<Vec<_>>();
         Ok(json!({"rulesFromSlot":rule.and_then(|rule|rule.rules_from_slot),"passPercent":acrux_execution::rules::PASS_PERCENT as u64,
             "knownKeys":acrux_execution::rules::KNOWN_KEYS,"nodeVersion":env!("CARGO_PKG_VERSION"),
-            "genesis":{"genesisStepFromSlot":rule.and_then(|rule|rule.genesis_step_from_slot),"nativeMintFromSlot":rule.and_then(|rule|rule.native_mint_from_slot),"creditRefundFromSlot":rule.and_then(|rule|rule.credit_refund_from_slot)},
+            "genesis":{"genesisStepFromSlot":rule.and_then(|rule|rule.genesis_step_from_slot),"nativeMintFromSlot":rule.and_then(|rule|rule.native_mint_from_slot),"creditRefundFromSlot":rule.and_then(|rule|rule.credit_refund_from_slot),"conformanceFromSlot":rule.and_then(|rule|rule.conformance_from_slot).or(self.config.conformance_from_slot),"priorityBurnFromSlot":rule.and_then(|rule|rule.priority_burn_from_slot)},
             "rules":rules}))
     }
     fn validator_set_json(&self,epoch:u64)->Result<Value> {
@@ -1285,6 +1295,7 @@ impl Network {
                 if archive.epochs.get(&epoch) == Some(&c) { gateway.epoch_cblock_proofs.entry(epoch).or_insert(c); }
             }
         }
+        if archive.upgrade_cblocks.contains(&c) { gateway.upgrade_cblocks.insert(c); }
         for refund in proof.get("refunds").and_then(Value::as_array).into_iter().flatten() {
             let sequence = refund["sequence"].as_str().expect("refund sequence").parse::<u64>().expect("refund sequence u64");
             gateway.archived_refunds.insert(sequence,archive.refunds[&sequence].clone());
@@ -3313,6 +3324,7 @@ impl Network {
             self.nodes[id].executor = Some(returned);
             let execution = result?;
             let executor = self.nodes[id].executor.as_ref().unwrap();
+            let conformance = executor.effective_conformance(s)?;
             let decimals = |mint: &str| executor.account(mint).ok().flatten().and_then(|m| crate::solana::mint_decimals(&m.owner.to_string(), &m.data));
             for result in execution.results.iter().filter(|_| id == 0) {
                 let Some(bytes) = solana_bytes.get(&result.id) else { continue };
@@ -3320,6 +3332,16 @@ impl Network {
                 let copies = source.get(&result.id).map_or(1, |s| s.len() as u64);
                 self.signature_ids.insert(signature.clone(), result.id.clone());
                 self.gateway.write().await.signatures.insert(signature.clone(), result.id.clone());
+                if execution.schedule.fee_rejected_ids.contains(&result.id)
+                    && result.rpc_error == Some(json!("InsufficientFundsForFee"))
+                {
+                    // An explicit resend can enter with a fresh target slot.
+                    self.admissions.remove(&result.id);
+                    let target = execution.merged_order.iter().find(|h| h.id == result.id).unwrap().target_slot;
+                    if let Some(ids) = self.admission_slots.get_mut(&target) {
+                        ids.retain(|id| id != &result.id);
+                    }
+                }
                 self.solana_sent.remove(&signature);
                 self.solana.record(signature, crate::solana::Executed {
                     id: result.id.clone(),
@@ -3328,7 +3350,7 @@ impl Network {
                     bytes: bytes.clone(),
                     fee: result.base_fee + result.priority_fee + copies * self.config.inclusion_fee,
                     err: result.error.clone(),
-                    metadata: crate::solana::RpcMetadata { error: result.rpc_error.clone(), inner_instructions: result.inner_instructions.clone() },
+                    metadata: crate::solana::RpcMetadata { error: result.rpc_error.clone(), inner_instructions: result.inner_instructions.clone(), loaded_addresses: result.before.loaded_addresses.clone() },
                     logs: result.logs.clone(),
                     units: result.compute_units,
                     pre_balances: {
@@ -3358,11 +3380,14 @@ impl Network {
                 execute_start.elapsed(),
             );
             for header in &execution.merged_order {
-                if !execution.schedule.selected_ids.contains(&header.id)
+                let exclusion = execution.exclusion(&header.id, conformance);
+                if exclusion.is_some()
                     && self.nodes[id].in_flight.get(&header.id).is_some_and(|(slot, _, _)| *slot <= s)
                 {
                     let (_, _, tx) = self.nodes[id].in_flight.remove(&header.id).unwrap();
-                    self.nodes[id].mempool.insert(header.id.clone(), tx);
+                    if exclusion == Some("capacity") {
+                        self.nodes[id].mempool.insert(header.id.clone(), tx);
+                    }
                 }
             }
             let base =
@@ -3374,11 +3399,12 @@ impl Network {
                 local.agreed = Some(accepted.clone());
                 local.state_hash = Some(execution.state_hash.clone());
                 if id == 0 {
-                    local.burn = Some(crate::fee_burns::SlotBurn { slot:s,
-                        burned_lamports:execution.results.iter().try_fold(0u64,|sum,result| -> Result<u64> {
-                            let burned = u64::try_from(u128::from(result.base_fee) * u128::from(crate::execution::Fees::default().base_burn_bps) / 10_000)?;
-                            sum.checked_add(burned).context("Slot burn observation overflow")
-                        })?,
+                    let (base_burned_lamports, priority_burned_lamports) = execution.results.iter().try_fold(
+                        (0u64, 0u64), |(base, priority), result| -> Result<_> {
+                            Ok((base.checked_add(result.base_fee_burned).context("Slot base burn overflow")?,
+                                priority.checked_add(result.priority_fee_burned).context("Slot priority burn overflow")?))
+                        })?;
+                    local.burn = Some(crate::fee_burns::SlotBurn { slot:s,base_burned_lamports,priority_burned_lamports,
                         at_ms:self.wall + base.saturating_duration_since(self.origin).as_millis() as u64 });
                 }
             }
@@ -3438,7 +3464,7 @@ impl Network {
             for q in &accepted {
                 step.event(s,at,"block.decrypted",json!({"proposer":q,"transactionIds":execution.merged_order.iter().filter(|h|source[&h.id].contains(&(*q as u8))).map(|h|h.id.clone()).collect::<Vec<_>>()}));
             }
-            let merged=execution.merged_order.iter().enumerate().map(|(position,h)|{let mut v=serde_json::to_value(h).unwrap();let selected=execution.schedule.selected_ids.contains(&h.id);let sources=&source[&h.id];v.as_object_mut().unwrap().extend(json!({"kind":if fragment_info.contains_key(&h.id){"fragments"}else{"plain"},"sourceProposers":sources,"n":fragment_info.get(&h.id).map(|f|f.0 as usize).unwrap_or(sources.len()),"t":fragment_info.get(&h.id).map(|f|f.1).unwrap_or(1),"fragmentIndices":fragment_info.get(&h.id).map(|f|f.2.iter().map(|i|i.index).collect::<Vec<_>>()).unwrap_or_default(),"position":position,"selected":selected,"exclusion":if selected{Value::Null}else{json!("capacity")}}).as_object().unwrap().clone());v}).collect::<Vec<_>>();
+            let merged=execution.merged_order.iter().enumerate().map(|(position,h)|{let mut v=serde_json::to_value(h).unwrap();let exclusion=execution.exclusion(&h.id,conformance);let selected=exclusion.is_none();let sources=&source[&h.id];v.as_object_mut().unwrap().extend(json!({"kind":if fragment_info.contains_key(&h.id){"fragments"}else{"plain"},"sourceProposers":sources,"n":fragment_info.get(&h.id).map(|f|f.0 as usize).unwrap_or(sources.len()),"t":fragment_info.get(&h.id).map(|f|f.1).unwrap_or(1),"fragmentIndices":fragment_info.get(&h.id).map(|f|f.2.iter().map(|i|i.index).collect::<Vec<_>>()).unwrap_or_default(),"position":position,"selected":selected,"exclusion":exclusion}).as_object().unwrap().clone());v}).collect::<Vec<_>>();
             step.event(s, at, "slot.merged", json!({"transactions":merged}));
             let sched = json!({"algorithm":4,"tracks":4,"capacityCu":self.config.track_capacity_cu,"placements":execution.schedule.placements,"gaps":execution.schedule.gaps});
             step.event(s, at, "slot.scheduled", sched.clone());
@@ -3517,7 +3543,7 @@ impl Network {
                         // fragment's inclusion fee when admitted, then the base and priority fees.
                         let copies = fragment_info.get(&h.id).map_or(source[&h.id].len(), |(_, _, inclusions)| inclusions.len()) as u64;
                         let inclusion = copies * self.config.inclusion_fee;
-                        let burned = result.base_fee * u64::from(crate::execution::Fees::default().base_burn_bps) / 10_000;
+                        let burned = result.base_fee_burned + result.priority_fee_burned;
                         tx["fees"] = json!({"base": result.base_fee.to_string(), "priority": result.priority_fee.to_string(), "inclusion": inclusion.to_string(),
                             "burned": burned.to_string(), "total": (result.base_fee + result.priority_fee + inclusion).to_string()});
                     }
@@ -4287,7 +4313,8 @@ impl Network {
                     let counter = node.checkpoints.get(&c).map(|checkpoint|node.executor.as_ref().unwrap().fee_burn_snapshot_at(checkpoint)).transpose()?.flatten();
                     let slots = (c * 4..c * 4 + 4).filter_map(|slot|node.slots.get(&slot).and_then(|local|local.burn.clone())).collect::<Vec<_>>();
                     let complete = slots.len() == 4;
-                    Ok(crate::fee_burns::Observation { cblock:c,slots,counter,complete })
+                    let priority_burn_from = node.executor.as_ref().unwrap().priority_burn_activation_at(node.checkpoints.get(&c).unwrap_or(checkpoint), c * 4 + 3)?;
+                    Ok(crate::fee_burns::Observation { cblock:c,slots,counter,complete,priority_burn_from })
                 }).collect::<Result<Vec<_>>>()?;
                 burns.push(crate::fee_burns::Batch { config:crate::fee_burns::Config {
                     program:bridge.program.to_string(),mint:native.solana_mint.to_string(),native_from_slot:native.slot,
@@ -5219,7 +5246,9 @@ impl Network {
                 let signature = tx.signatures.first().context("unsigned transaction")?.to_string();
                 // A resend answers the signature, as Solana does; one that has not executed yet goes
                 // out again exactly as it was first submitted.
-                if self.solana.get(&signature).is_some() {
+                if self.solana.get(&signature).is_some_and(|record|
+                    record.metadata.error != Some(json!("InsufficientFundsForFee")) || executor.is_executed(&record.id))
+                {
                     return Ok(json!(signature));
                 }
                 if let Some(params) = self.solana_sent.get(&signature).cloned() {
@@ -5229,6 +5258,12 @@ impl Network {
                 let target = self.latest_started() + SEND_LEAD_SLOTS;
                 let valid = executor.validate_transaction(&bytes, target).map_err(|e| anyhow::anyhow!("Transaction simulation failed: {e}"))?;
                 if arg(1)["skipPreflight"] != json!(true) {
+                    // LiteSVM's simulation does not charge Acrux priority or inclusion fees.
+                    // Check the quote before dispatching copies whose inclusion fees are final.
+                    if executor.effective_conformance(target)? {
+                        ensure!(executor.can_pay_quoted_fee(&valid, 3)?,
+                            "Transaction simulation failed: InsufficientFundsForFee");
+                    }
                     let limits = crate::limits::limits();
                     anyhow::ensure!(limits.simulation_ready(client), "RATE_LIMITED: too much simulation from this address; slow down or send with skipPreflight");
                     let simulated = self.nodes[0].executor.as_mut().unwrap().simulate(&bytes, true, false)?;

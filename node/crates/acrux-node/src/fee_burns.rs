@@ -23,7 +23,8 @@ pub struct Config {
 #[derive(Clone)]
 pub struct SlotBurn {
     pub slot: u64,
-    pub burned_lamports: u64,
+    pub base_burned_lamports: u64,
+    pub priority_burned_lamports: u64,
     pub at_ms: u64,
 }
 
@@ -32,6 +33,7 @@ pub struct Observation {
     pub cblock: u64,
     pub slots: Vec<SlotBurn>,
     pub complete: bool,
+    pub priority_burn_from: Option<u64>,
     pub counter: Option<FeeBurnSnapshot>,
 }
 
@@ -45,7 +47,7 @@ pub struct Batch {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Epoch {
-    base_fee_burned_lamports: Option<u64>,
+    burned_lamports: Option<u64>,
     fee_burn_amount_base_units: Option<u64>,
     remainder_lamports: Option<u64>,
     started_at: Option<u64>,
@@ -57,6 +59,21 @@ struct Progress {
     from_slot: u64,
     through: Option<u64>,
     counter: Option<FeeBurnSnapshot>,
+}
+
+// The original bincode prefix stores the combined amount. Old rows predate priority burns.
+fn read_split<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<(T, Option<u64>)> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let value = bincode::deserialize_from(&mut cursor)?;
+    let priority = if cursor.position() == bytes.len() as u64 { Some(0) }
+        else { bincode::deserialize_from(&mut cursor)? };
+    Ok((value, priority))
+}
+
+fn split(total: Option<u64>, priority: Option<u64>) -> Result<(Option<String>, Option<String>)> {
+    let priority = if total == Some(0) { Some(0) } else { priority };
+    let base = total.zip(priority).map(|(t,p)| t.checked_sub(p).context("Priority burn exceeds total")).transpose()?;
+    Ok((base.map(|n| n.to_string()), priority.map(|n| n.to_string())))
 }
 
 pub fn create_tables(write: &WriteTransaction) -> Result<()> {
@@ -71,8 +88,8 @@ pub fn write(write: &WriteTransaction, batches: &[Batch]) -> Result<()> {
     if batches.is_empty() { return Ok(()) }
     let mut epochs = write.open_table(EPOCHS)?;
     let mut metadata = write.open_table(META)?;
-    let mut progress: Progress = metadata.get("progress")?.map(|v| bincode::deserialize(v.value())).transpose()?
-        .unwrap_or(Progress { from_slot:batches[0].from_slot,through:None,counter:None });
+    let (mut progress, mut recorded_priority) = metadata.get("progress")?.map(|v| read_split(v.value())).transpose()?
+        .unwrap_or((Progress { from_slot:batches[0].from_slot,through:None,counter:None }, Some(0)));
     for batch in batches {
         let config = &batch.config;
         for observation in &batch.observations {
@@ -84,12 +101,27 @@ pub fn write(write: &WriteTransaction, batches: &[Batch]) -> Result<()> {
             }
             let first = (epoch * config.epoch_slots).max(config.native_from_slot);
             let last = (epoch + 1).checked_mul(config.epoch_slots).context("Burn epoch overflow")? - 1;
-            let mut row: Epoch = epochs.get(epoch)?.map(|v| bincode::deserialize(v.value())).transpose()?
-                .unwrap_or(Epoch { base_fee_burned_lamports:(first >= progress.from_slot).then_some(0),..Epoch::default() });
-            if !observation.complete { row.base_fee_burned_lamports = None; }
+            let missed_priority = observation.priority_burn_from.is_some_and(|from| from < progress.from_slot && first < progress.from_slot);
+            let (mut row, mut priority) = epochs.get(epoch)?.map(|v| read_split(v.value())).transpose()?
+                .unwrap_or((Epoch { burned_lamports:(first >= progress.from_slot).then_some(0),..Epoch::default() }, (!missed_priority).then_some(0)));
+            if !observation.complete {
+                row.burned_lamports = None;
+                if observation.priority_burn_from.is_some() {
+                    priority = None;
+                    recorded_priority = None;
+                }
+            }
             for slot in observation.slots.iter().filter(|slot| slot.slot >= config.native_from_slot) {
-                if let Some(total) = &mut row.base_fee_burned_lamports {
-                    *total = total.checked_add(slot.burned_lamports).context("Epoch burn observation overflow")?;
+                if let Some(total) = &mut row.burned_lamports {
+                    *total = total.checked_add(slot.base_burned_lamports).and_then(|n| n.checked_add(slot.priority_burned_lamports)).context("Epoch burn observation overflow")?;
+                }
+                if let Some(sum) = &mut priority {
+                    *sum = sum.checked_add(slot.priority_burned_lamports).context("Epoch priority burn overflow")?;
+                }
+                if config.fee_burn_from_slot.is_some_and(|from| slot.slot >= from) {
+                    if let Some(sum) = &mut recorded_priority {
+                        *sum = sum.checked_add(slot.priority_burned_lamports).context("Cumulative priority burn overflow")?;
+                    }
                 }
                 if slot.slot == first { row.started_at = Some(slot.at_ms); }
                 // Epoch UTC intervals are half-open: include the final slot's 50 ms.
@@ -100,7 +132,7 @@ pub fn write(write: &WriteTransaction, batches: &[Batch]) -> Result<()> {
                 // this read model was installed. At closure keep the observed sum: the counter
                 // has reset it, and the rounded amount alone cannot recover the incoming dust.
                 if counter.epoch == epoch && counter.last_closed_epoch != epoch {
-                    row.base_fee_burned_lamports = Some(counter.epoch_burned_lamports);
+                    row.burned_lamports = Some(counter.epoch_burned_lamports);
                 }
                 if observation.cblock * 4 + 3 == last && counter.last_closed_epoch == epoch {
                     row.fee_burn_amount_base_units = Some(counter.last_closed_amount);
@@ -108,11 +140,11 @@ pub fn write(write: &WriteTransaction, batches: &[Batch]) -> Result<()> {
                 }
                 progress.counter = Some(counter.clone());
             }
-            epochs.insert(epoch,bincode::serialize(&row)?.as_slice())?;
+            epochs.insert(epoch,bincode::serialize(&(&row,priority))?.as_slice())?;
             progress.through = Some(observation.cblock);
         }
     }
-    metadata.insert("progress",bincode::serialize(&progress)?.as_slice())?;
+    metadata.insert("progress",bincode::serialize(&(&progress,recorded_priority))?.as_slice())?;
     Ok(())
 }
 
@@ -125,10 +157,10 @@ pub struct FeeBurnStore {
 impl FeeBurnStore {
     /// An upgraded process may first see an already durable checkpoint. Keep its authoritative
     /// counter without pretending its old slot observations or UTC boundaries are available.
-    pub fn observe_saved(&self, cblock: u64, counter: Option<FeeBurnSnapshot>) -> Result<()> {
+    pub fn observe_saved(&self, cblock: u64, counter: Option<FeeBurnSnapshot>, priority_burn_from: Option<u64>) -> Result<()> {
         let write = self.db.begin_write()?;
         self::write(&write,&[Batch { config:self.config.clone(),from_slot:cblock * 4 + 4,
-            observations:vec![Observation { cblock,slots:vec![],complete:false,counter }] }])?;
+            observations:vec![Observation { cblock,slots:vec![],complete:false,counter,priority_burn_from }] }])?;
         write.commit()?;
         Ok(())
     }
@@ -140,7 +172,8 @@ impl FeeBurnStore {
         let config = &self.config;
         let read = self.db.begin_read()?;
         let epochs = read.open_table(EPOCHS)?;
-        let progress: Option<Progress> = read.open_table(META)?.get("progress")?.map(|v| bincode::deserialize(v.value())).transpose()?;
+        let (progress, recorded_priority) = read.open_table(META)?.get("progress")?.map(|v| read_split::<Progress>(v.value())).transpose()?
+            .map_or((None, Some(0)), |(p,priority)| (Some(p),priority));
         let head = head.filter(|cblock| cblock * 4 + 3 >= config.native_from_slot);
         let first_epoch = config.native_from_slot / config.epoch_slots;
         let newest = head.map(|cblock| (cblock * 4 + 3) / config.epoch_slots);
@@ -151,11 +184,11 @@ impl FeeBurnStore {
                 let first = (epoch * config.epoch_slots).max(config.native_from_slot);
                 let end = (epoch+1).checked_mul(config.epoch_slots).context("Burn epoch overflow")? - 1;
                 let closed = head.is_some_and(|cblock| cblock * 4 + 3 >= end);
-                let stored = epochs.get(epoch)?.map(|v| bincode::deserialize::<Epoch>(v.value())).transpose()?;
+                let stored = epochs.get(epoch)?.map(|v| read_split::<Epoch>(v.value())).transpose()?;
                 let missing = stored.is_none();
-                let mut row = stored.unwrap_or_default();
+                let (mut row, mut priority) = stored.unwrap_or_default();
                 let fully_observed = progress.as_ref().is_some_and(|p| first >= p.from_slot && p.through.is_some_and(|c| c * 4 + 3 >= end));
-                if missing && fully_observed { row.base_fee_burned_lamports = Some(0); }
+                if missing && fully_observed { row.burned_lamports = Some(0); priority = Some(0); }
                 let burn_active = config.fee_burn_from_slot.is_some_and(|from| end >= from);
                 if !burn_active {
                     row.fee_burn_amount_base_units = Some(0);
@@ -163,18 +196,23 @@ impl FeeBurnStore {
                 } else if closed && row.fee_burn_amount_base_units.is_none() {
                     row.fee_burn_amount_base_units = archived_amount(epoch)?;
                 }
+                let (base, priority) = split(row.burned_lamports, priority)?;
                 items.push(json!({"epoch":epoch,"firstSlot":first,"lastSlot":end,"startedAt":row.started_at,
                     "endedAt":if closed { row.ended_at } else { None },"closed":closed,
-                    "baseFeeBurnedLamports":row.base_fee_burned_lamports.map(|n|n.to_string()),
+                    "baseFeeBurnedLamports":base,"priorityFeeBurnedLamports":priority,
+                    "burnedLamports":row.burned_lamports.map(|n|n.to_string()),
                     "feeBurnAmountBaseUnits":row.fee_burn_amount_base_units.map(|n|n.to_string()),
                     "remainderLamports":row.remainder_lamports.map(|n|n.to_string())}));
             }
         }
         let next = items.last().and_then(|row|row["epoch"].as_u64()).filter(|epoch|*epoch>first_epoch).map(|epoch|epoch.to_string());
+        let raw = progress.as_ref().and_then(|p|p.counter.as_ref()).map_or(0, |c| c.raw_burned_lamports);
+        let (base, priority) = split(Some(raw), recorded_priority)?;
         let allocated = progress.and_then(|p|p.counter).map(|counter| -> Result<u64> {
             Ok(counter.raw_burned_lamports.checked_sub(counter.epoch_burned_lamports).and_then(|n|n.checked_sub(counter.carried_lamports)).context("Invalid committed fee burn observation")? / config.scale)
         }).transpose()?.unwrap_or(0);
         Ok(json!({"program":config.program,"mint":config.mint,"nativeFromSlot":config.native_from_slot,
+            "burnedLamports":raw.to_string(),"baseFeeBurnedLamports":base,"priorityFeeBurnedLamports":priority,
             "epochSlots":config.epoch_slots,"items":items,"nextCursor":next,"feeBurnedBaseUnits":allocated.to_string()}))
     }
 }
@@ -185,6 +223,16 @@ mod tests {
     use crate::execution::{BridgeCredit,ExecutionItem,FeeBurnConfig,NativeCutover,SvmExecutor};
     use solana_sdk::{hash::Hash,pubkey::Pubkey,signature::{Keypair,Signer},system_instruction,transaction::Transaction};
     use std::str::FromStr;
+
+    #[test]
+    fn legacy_index_rows_are_base_only_and_missing_priority_history_stays_unknown() {
+        let legacy = Epoch { burned_lamports: Some(2500), ..Epoch::default() };
+        let (epoch, priority) = read_split::<Epoch>(&bincode::serialize(&legacy).unwrap()).unwrap();
+        assert_eq!(split(epoch.burned_lamports, priority).unwrap(), (Some("2500".into()), Some("0".into())));
+        let bytes = bincode::serialize(&(legacy, None::<u64>)).unwrap();
+        let (epoch, priority) = read_split::<Epoch>(&bytes).unwrap();
+        assert_eq!(split(epoch.burned_lamports, priority).unwrap(), (None, None));
+    }
 
     #[test]
     fn fee_burn_pages_preserve_hashed_epoch_observations_across_restart() {
@@ -199,6 +247,7 @@ mod tests {
         executor.set_bridge(bridge);
         executor.set_native_cutover(NativeCutover { slot:4,solana_mint:mint,lamports_per_base_unit:4000 });
         executor.set_fee_burn_config(FeeBurnConfig { from_slot:8,epoch_slots:8 });
+        executor.set_priority_burn_from(24);
         executor.set_proposers(&[(1,proposer.to_string())]).unwrap();
         executor.set_credits(vec![
             BridgeCredit { sequence:0,solana_mint:mint.to_string(),decimals:6,recipient:owner.pubkey().to_string(),amount:10_000 },
@@ -210,19 +259,26 @@ mod tests {
         let mut slots = vec![];
         for slot in 4..=27 {
             let items = if [5,9,13,17,25].contains(&slot) {
-                let tx = Transaction::new_signed_with_payer(&[system_instruction::transfer(&owner.pubkey(),&recipient,slot)],
+                let mut instructions = vec![];
+                if slot == 25 {
+                    use solana_sdk::compute_budget::ComputeBudgetInstruction as Budget;
+                    instructions.extend([Budget::set_compute_unit_limit(20_000), Budget::set_compute_unit_price(1_000_000)]);
+                }
+                instructions.push(system_instruction::transfer(&owner.pubkey(),&recipient,slot));
+                let tx = Transaction::new_signed_with_payer(&instructions,
                     Some(&owner.pubkey()),&[&owner],Hash::from_str(&executor.latest_blockhash()).unwrap());
                 vec![ExecutionItem { transaction:executor.validate_transaction(&bincode::serialize(&tx).unwrap(),slot).unwrap(),source_proposers:vec![1] }]
             } else { vec![] };
             let executed = executor.execute_slot(slot,items).unwrap();
             assert!(executed.results.iter().all(|result|result.success));
-            slots.push(SlotBurn { slot,burned_lamports:executed.results.iter().map(|result|result.base_fee/2).sum(),at_ms:1_700_000_000_000+slot*50 });
+            slots.push(SlotBurn { slot,base_burned_lamports:executed.results.iter().map(|r|r.base_fee_burned).sum(),
+                priority_burned_lamports:executed.results.iter().map(|r|r.priority_fee_burned).sum(),at_ms:1_700_000_000_000+slot*50 });
             if slot%4 == 3 {
                 let checkpoint = executor.checkpoint();
                 let hash = checkpoint.hash();
                 let counter = executor.fee_burn_snapshot_at(&checkpoint).unwrap();
                 assert_eq!(checkpoint.hash(),hash,"reading the hashed counter cannot mutate it");
-                observations.push(Observation { cblock:slot/4,slots:std::mem::take(&mut slots),complete:true,counter });
+                observations.push(Observation { cblock:slot/4,slots:std::mem::take(&mut slots),complete:true,counter,priority_burn_from:executor.priority_burn_activation_at(&checkpoint,slot).unwrap() });
             }
         }
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target").join(format!("fee-burn-pages-{}.redb",Pubkey::new_unique()));
@@ -236,6 +292,11 @@ mod tests {
             let first = store.page(Some(6),None,2,|_|Ok(None)).unwrap();
             assert_eq!(first["items"][0]["epoch"],3);
             assert_eq!(first["items"][0]["baseFeeBurnedLamports"],"2500");
+            assert_eq!(first["items"][0]["priorityFeeBurnedLamports"],"10000");
+            assert_eq!(first["items"][0]["burnedLamports"],"12500");
+            assert_eq!(first["priorityFeeBurnedLamports"],"10000");
+            assert_eq!(first["baseFeeBurnedLamports"],"10000");
+            assert_eq!(first["burnedLamports"],"20000");
             assert_eq!(first["items"][0]["closed"],false);
             assert!(first["items"][0]["endedAt"].is_null());
             assert_eq!(first["items"][1]["baseFeeBurnedLamports"],"2500");

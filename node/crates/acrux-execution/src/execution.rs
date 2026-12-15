@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 use solana_sdk::{
     account::{Account, ReadableAccount},
     clock::Clock,
+    message::{v0::LoadedAddresses, VersionedMessage},
+    nonce::state::{Data as NonceData, DurableNonce, State as NonceState, Versions as NonceVersions},
+    slot_hashes::{SlotHashes, MAX_ENTRIES},
     hash::Hash,
     pubkey::Pubkey,
     system_program,
@@ -35,7 +38,16 @@ pub struct Fees {
     pub inclusion_lamports: u64,
     pub base_fee_per_signature: u64,
     pub base_burn_bps: u16,
+    #[serde(default = "default_priority_burn_bps")]
+    pub priority_burn_bps: u16,
 }
+fn default_priority_burn_bps() -> u16 { 5_000 }
+
+fn burn_share(fee: u64, bps: u16) -> u64 {
+    // Validated rates are at most 10,000, so the rounded share always fits u64.
+    (u128::from(fee) * u128::from(bps) / 10_000) as u64
+}
+
 impl Default for Fees {
     fn default() -> Self {
         Self {
@@ -43,6 +55,7 @@ impl Default for Fees {
             inclusion_lamports: INCLUSION_LAMPORTS,
             base_fee_per_signature: BASE_FEE_PER_SIGNATURE,
             base_burn_bps: 5000,
+            priority_burn_bps: default_priority_burn_bps(),
         }
     }
 }
@@ -84,6 +97,10 @@ pub struct ExecutionResult {
     pub rpc_error: Option<serde_json::Value>,
     #[serde(skip)]
     pub inner_instructions: Option<serde_json::Value>,
+    #[serde(default)]
+    pub base_fee_burned: u64,
+    #[serde(default)]
+    pub priority_fee_burned: u64,
     pub base_fee: u64,
     pub priority_fee: u64,
     /// The message's accounts, in its key order, before this transaction's base and priority
@@ -97,6 +114,7 @@ pub struct ExecutionResult {
 /// Lamports of each account key, and each key's token account (SPL Token or Token-2022) by index.
 #[derive(Clone, Debug, Default)]
 pub struct AccountView {
+    pub loaded_addresses: LoadedAddresses,
     pub lamports: Vec<u64>,
     pub tokens: Vec<(u8, Account)>,
 }
@@ -108,6 +126,15 @@ pub struct SlotExecution {
     pub schedule: Selection,
     pub results: Vec<ExecutionResult>,
     pub state_hash: String,
+}
+
+impl SlotExecution {
+    pub fn exclusion(&self, id: &str, conformance: bool) -> Option<&'static str> {
+        if self.schedule.selected_ids.iter().any(|selected| selected == id) { return None }
+        if self.schedule.fee_rejected_ids.iter().any(|rejected| rejected == id) { return Some("fee") }
+        if conformance && self.results.iter().any(|result| result.id == id) { return Some("invalid") }
+        Some("capacity")
+    }
 }
 
 pub struct GenesisProgram {
@@ -399,6 +426,8 @@ pub struct SvmExecutor {
     recent: VecDeque<(Hash, u64)>,
     /// The builtin and genesis programs whose accounts enter the state hash at genesis.
     allowed_programs: BTreeSet<Pubkey>,
+    /// Genesis programs loaded from disk, carried in follower snapshots so source builds match.
+    genesis_programs: BTreeSet<Pubkey>,
     fees: Fees,
     track_capacity_cu: u64,
     /// Each placement's code-account indexes. Mutable pool/config accounts do not trigger re-placement.
@@ -420,6 +449,8 @@ pub struct SvmExecutor {
     admission_config: Option<AdmissionConfig>,
     fee_burn_config: Option<FeeBurnConfig>,
     credit_refund_from: Option<u64>,
+    conformance_from: Option<u64>,
+    priority_burn_from: Option<u64>,
     earnings: Earnings,
 }
 
@@ -449,15 +480,15 @@ impl SvmExecutor {
         }
     }
 
-    /// The state a follower starts from. Executables come from the follower's own build (builtins,
-    /// the SPL programs, the genesis programs), except the program accounts of programs deployed on
-    /// the chain through the upgradeable loader, which are carried as any account is.
+    /// The state a follower starts from. Builtins and SPL programs come from the follower's own
+    /// build; genesis programs and upgradeable programs deployed on chain are carried in the
+    /// snapshot so a source build does not depend on matching the genesis SBF compiler.
     pub fn snapshot(&self, checkpoint: &ExecutorCheckpoint) -> ExecutorSnapshot {
         ExecutorSnapshot {
             accounts: checkpoint
                 .accounts
                 .iter()
-                .filter(|(_, a)| !a.executable || a.owner == solana_sdk::bpf_loader_upgradeable::id())
+                .filter(|(k, a)| !a.executable || a.owner == solana_sdk::bpf_loader_upgradeable::id() || self.genesis_programs.contains(k))
                 .map(|(k, a)| (k.to_string(), a.as_ref().clone()))
                 .collect(),
             executed: checkpoint.executed.iter().map(|(k, v)| (k.clone(), *v)).collect(),
@@ -500,7 +531,7 @@ impl SvmExecutor {
         this.executed = state.executed.into_iter().collect();
         this.recent = state.recent.into_iter().map(|(h, s)| Ok((Hash::from_str(&h)?, s))).collect::<Result<_>>()?;
         this.inclusion_used = state.inclusion_used.into_iter().map(|(w, p, q, v)| Ok(((w, Pubkey::from_str(&p)?, q), v))).collect::<Result<_>>()?;
-        this.fees = state.fees;
+        this.set_fees(state.fees)?;
         this.track_capacity_cu = state.track_capacity_cu;
         Ok(this)
     }
@@ -520,7 +551,7 @@ impl SvmExecutor {
         self.executed = snapshot.executed.into_iter().collect();
         self.recent = snapshot.recent.into_iter().map(|(h, s)| Ok((Hash::from_str(&h)?, s))).collect::<Result<_>>()?;
         self.inclusion_used = snapshot.inclusion_used.into_iter().map(|(w, p, q, v)| Ok(((w, Pubkey::from_str(&p)?, q), v))).collect::<Result<_>>()?;
-        self.fees = snapshot.fees;
+        self.set_fees(snapshot.fees)?;
         self.track_capacity_cu = snapshot.track_capacity_cu;
         self.earnings.state = EarningsState::default();
         Ok(())
@@ -567,7 +598,8 @@ impl SvmExecutor {
     }
 
     fn remember_executed(&mut self, id: String, bytes: &[u8]) {
-        let slot = recent_blockhash(bytes).and_then(|hash| self.blockhash_slot(&hash)).unwrap_or(0);
+        let slot = recent_blockhash(bytes).and_then(|hash| self.blockhash_slot(&hash))
+            .unwrap_or_else(|| self.svm.get_sysvar::<Clock>().slot);
         self.executed.insert(id, slot);
     }
 
@@ -621,6 +653,7 @@ impl SvmExecutor {
             executed: BTreeMap::new(),
             recent: VecDeque::new(),
             allowed_programs: BTreeSet::from([system_program::id()]),
+            genesis_programs: BTreeSet::new(),
             fees: Fees::default(),
             track_capacity_cu: selection::TRACK_CAPACITY_CU,
             placements: vec![],
@@ -635,6 +668,8 @@ impl SvmExecutor {
             admission_config: None,
             fee_burn_config: None,
             credit_refund_from: None,
+            conformance_from: None,
+            priority_burn_from: None,
             earnings: Earnings::default(),
         };
         for program in [
@@ -650,6 +685,7 @@ impl SvmExecutor {
                 .add_program_from_file(key, &program.path)
                 .with_context(|| format!("Load genesis program {}", program.address))?;
             this.allowed_programs.insert(key);
+            this.genesis_programs.insert(key);
             this.refresh(key);
         }
         for (address, lamports) in balances {
@@ -696,6 +732,7 @@ impl SvmExecutor {
         if fees.base_burn_bps > 10_000 {
             bail!("Base-fee burn must be at most 10000 bps");
         }
+        anyhow::ensure!(fees.priority_burn_bps <= 10_000, "Priority-fee burn must be at most 10000 bps");
         self.fees = fees;
         Ok(())
     }
@@ -712,12 +749,28 @@ impl SvmExecutor {
     /// priority fee its compute budget sets, and an inclusion fee per copy. None when its blockhash
     /// is no longer held, as Solana's `getFeeForMessage` answers.
     pub fn fee_for_message(&self, message: &solana_sdk::message::VersionedMessage, copies: u64) -> Result<Option<u64>> {
-        if self.blockhash_slot(message.recent_blockhash()).is_none() {
-            return Ok(None);
+        let conformance = self.effective_conformance(self.bank_slot(None))?;
+        if !self.message_hash_valid(message, conformance) { return Ok(None) }
+        let (limit, price) = compute_budget(message, conformance)?;
+        if conformance {
+            return Ok(Some(self.quoted_fee(signature_count(message), limit, price, copies)?));
         }
-        let (limit, price) = compute_budget(message)?;
         let base = u64::from(message.header().num_required_signatures) * self.fees.base_fee_per_signature;
         Ok(Some(base + priority_fee(price, limit)? + copies * self.fees.inclusion_lamports))
+    }
+
+    fn quoted_fee(&self, signatures: u64, limit: u64, price: u64, copies: u64) -> Result<u64> {
+        let priority = priority_fee(price, limit)?;
+        signatures.checked_mul(self.fees.base_fee_per_signature)
+            .and_then(|base| base.checked_add(priority))
+            .and_then(|fees| fees.checked_add(copies.checked_mul(self.fees.inclusion_lamports)?))
+            .context("Transaction fee overflow")
+    }
+
+    pub fn can_pay_quoted_fee(&self, tx: &ValidatedTx, copies: u64) -> Result<bool> {
+        let header = &tx.header;
+        let fee = self.quoted_fee(tx.signature_count, header.compute_limit, header.priority_fee_per_cu.parse()?, copies)?;
+        Ok(self.balance(&header.fee_payer)?.checked_sub(fee).is_some_and(|rest| rest >= self.fees.reserve_lamports))
     }
 
     /// Runs a transaction against the current state without keeping anything, the way Solana's
@@ -737,7 +790,7 @@ impl SvmExecutor {
             let hash = Hash::from_str(&self.latest_blockhash())?;
             tx.message.set_recent_blockhash(hash);
             replaced = Some(hash.to_string());
-        } else if self.blockhash_slot(tx.message.recent_blockhash()).is_none() {
+        } else if !self.message_hash_valid(&tx.message, self.effective_conformance(self.bank_slot(None))?) {
             return Ok(Simulation { err: Some(solana_sdk::transaction::TransactionError::BlockhashNotFound), logs: vec![], units: 0, replaced });
         }
         let checked = !sig_verify || replace_blockhash;
@@ -898,7 +951,34 @@ impl SvmExecutor {
     }
 
     pub fn blockhash_valid(&self, bytes: &[u8]) -> bool {
-        recent_blockhash(bytes).is_some_and(|hash| self.blockhash_slot(&hash).is_some())
+        self.effective_conformance(self.bank_slot(None)).is_ok_and(|active| self.blockhash_valid_at(bytes, active))
+    }
+
+    fn blockhash_valid_at(&self, bytes: &[u8], conformance: bool) -> bool {
+        bincode::deserialize::<VersionedTransaction>(bytes)
+            .is_ok_and(|tx| self.message_hash_valid(&tx.message, conformance))
+    }
+
+    fn message_hash_valid(&self, message: &VersionedMessage, conformance: bool) -> bool {
+        self.blockhash_slot(message.recent_blockhash()).is_some()
+            || (conformance && self.durable_nonce(message).is_some())
+    }
+
+    fn durable_nonce(&self, message: &VersionedMessage) -> Option<(Pubkey, NonceData)> {
+        let ix = message.instructions().first()?;
+        let keys = message.static_account_keys();
+        if keys.get(usize::from(ix.program_id_index))? != &system_program::id()
+            || !ix.data.starts_with(&4u32.to_le_bytes()) // SystemInstruction::AdvanceNonceAccount
+        { return None }
+        let nonce_index = usize::from(*ix.accounts.first()?);
+        let nonce_key = *keys.get(nonce_index)?;
+        let authority = usize::from(*ix.accounts.get(2)?);
+        if !message.is_maybe_writable(nonce_index, None) || !message.is_signer(authority) { return None }
+        let account = self.svm.get_account(&nonce_key)?;
+        if account.owner != system_program::id() || account.data.len() != NonceState::size() { return None }
+        let versions: NonceVersions = bincode::deserialize(&account.data).ok()?;
+        let data = versions.verify_recent_blockhash(message.recent_blockhash())?;
+        (keys.get(authority)? == &data.authority).then(|| (nonce_key, data.clone()))
     }
 
     pub fn is_executed(&self, id: &str) -> bool {
@@ -908,7 +988,7 @@ impl SvmExecutor {
     /// Admission: the structural check plus a blockhash this chain still holds.
     pub fn validate_transaction(&self, bytes: &[u8], target_slot: u64) -> Result<ValidatedTx> {
         let valid = self.check_transaction(bytes, target_slot)?;
-        if !self.blockhash_valid(bytes) {
+        if !self.blockhash_valid_at(bytes, self.effective_conformance(target_slot)?) {
             bail!("Blockhash not found: fetch a recent one with getLatestBlockhash");
         }
         Ok(valid)
@@ -930,68 +1010,59 @@ impl SvmExecutor {
         tx.sanitize().context("Malformed Solana transaction")?;
         tx.verify_and_hash_message()
             .context("Invalid transaction signature")?;
-        if !tx
-            .message
-            .address_table_lookups()
-            .map_or(true, |lookups| lookups.is_empty())
-        {
-            bail!("Address lookup tables are not configured in this genesis");
-        }
         let keys = tx.message.static_account_keys();
         let payer = *keys.first().context("Transaction has no fee payer")?;
-        let mut compute_limit = None;
-        let mut price = None;
-        let mut normal_instructions = 0u64;
-        let compute_program = Pubkey::from_str("ComputeBudget111111111111111111111111111111")?;
-        for ix in tx.message.instructions() {
-            let program = keys
-                .get(ix.program_id_index as usize)
-                .context("Bad program index")?;
-            if *program == compute_program {
-                match ix.data.as_slice() {
-                    [2, rest @ ..] if rest.len() == 4 => {
-                        if compute_limit.is_some() {
-                            bail!("Duplicate compute limit");
-                        }
-                        compute_limit = Some(u32::from_le_bytes(rest.try_into().unwrap()) as u64);
-                    }
-                    [3, rest @ ..] if rest.len() == 8 => {
-                        if price.is_some() {
-                            bail!("Duplicate compute price");
-                        }
-                        price = Some(u64::from_le_bytes(rest.try_into().unwrap()));
-                    }
-                    // RequestHeapFrame and SetLoadedAccountsDataSizeLimit: the SVM applies them.
-                    [1, rest @ ..] | [4, rest @ ..] if rest.len() == 4 => {}
-                    _ => bail!("Unsupported compute budget instruction"),
-                }
-            } else {
-                normal_instructions += 1;
-            }
-        }
-        let compute_limit = compute_limit.unwrap_or((normal_instructions * 200_000).min(1_400_000));
-        if compute_limit == 0 || compute_limit > 1_400_000 {
-            bail!("Invalid compute limit");
-        }
+        let conformance = self.effective_conformance(target_slot)?;
+        let (compute_limit, price) = if conformance {
+            agave_budget(&tx.message)?
+        } else {
+            legacy_checked_budget(&tx.message)?
+        };
+        let loaded = self.lookup_addresses(&tx.message, conformance)?;
         let writable_accounts = keys
             .iter()
             .enumerate()
             .filter(|(i, _)| tx.message.is_maybe_writable(*i, None))
             .map(|(_, key)| key.to_string())
+            .chain(loaded.writable.iter().map(ToString::to_string))
             .collect();
         let id = hex::encode(Sha256::digest(tx.message.serialize()));
         Ok(ValidatedTx {
             bytes: bytes.to_vec(),
-            signature_count: tx.signatures.len() as u64,
+            signature_count: if conformance { signature_count(&tx.message) } else { tx.signatures.len() as u64 },
             header: TxHeader {
                 id,
                 fee_payer: payer.to_string(),
-                priority_fee_per_cu: price.unwrap_or(0).to_string(),
+                priority_fee_per_cu: price.to_string(),
                 compute_limit,
                 writable_accounts,
                 target_slot,
             },
         })
+    }
+
+    fn lookup_addresses(&self, message: &VersionedMessage, conformance: bool) -> Result<LoadedAddresses> {
+        use solana_sdk::address_lookup_table::{program, state::AddressLookupTable};
+        let mut loaded = LoadedAddresses::default();
+        let Some(lookups) = message.address_table_lookups().filter(|tables| !tables.is_empty()) else {
+            return Ok(loaded);
+        };
+        if !conformance { bail!("Address lookup tables are not configured in this genesis") }
+        let slot = self.svm.get_sysvar::<Clock>().slot;
+        let hashes = self.svm.get_sysvar::<SlotHashes>();
+        for lookup in lookups {
+            let key = lookup.account_key;
+            let account = self.svm.get_account(&key)
+                .with_context(|| format!("Address lookup table {key} not found"))?;
+            anyhow::ensure!(account.owner == program::id(), "Invalid owner for address lookup table {key}");
+            let table = AddressLookupTable::deserialize(&account.data)
+                .with_context(|| format!("Invalid data in address lookup table {key}"))?;
+            let resolve = |indexes: &[u8]| table.lookup(slot, indexes, &hashes)
+                .with_context(|| format!("Inactive address lookup table {key} or invalid lookup index at slot {slot}"));
+            loaded.writable.extend(resolve(&lookup.writable_indexes)?);
+            loaded.readonly.extend(resolve(&lookup.readonly_indexes)?);
+        }
+        Ok(loaded)
     }
 
     pub fn set_placements(&mut self, placements: Vec<Placement>) {
@@ -1213,15 +1284,17 @@ impl SvmExecutor {
         Ok(())
     }
 
-    fn base_fee_burn_backed(&self, burned: u64) -> Result<bool> {
-        if self.fee_burn_state()?.is_none() { return Ok(true) }
+    fn fee_burn_backed(&self, burned: u64, priority_burned: u64) -> Result<bool> {
+        // Legacy base fees can burn before native activation. A priority burn needs the
+        // native counter so that every charged lamport can be settled through the outbox.
+        if self.fee_burn_state()?.is_none() { return Ok(priority_burned == 0) }
         let gate = self.native_gate()?.context("Fee burns require native ACRUX")?;
         let credited = u64::from_le_bytes(gate.data[48..56].try_into().unwrap());
         let withdrawn = u64::from_le_bytes(gate.data[56..64].try_into().unwrap());
         Ok(credited - withdrawn >= burned)
     }
 
-    fn record_base_fee_burn(&mut self, burned: u64) -> Result<()> {
+    fn record_fee_burn(&mut self, burned: u64) -> Result<()> {
         let Some(mut state) = self.fee_burn_state()?.filter(|_| burned > 0) else { return Ok(()) };
         let bridge = self.bridge.unwrap();
         let mut gate = self.native_gate()?.context("Fee burns require native ACRUX")?;
@@ -1902,6 +1975,31 @@ impl SvmExecutor {
             .unwrap_or(0)
     }
 
+    pub fn set_conformance_from(&mut self, slot: u64) {
+        self.conformance_from = Some(slot);
+    }
+
+    pub fn effective_conformance(&self, slot: u64) -> Result<bool> {
+        Ok(self.effective_slot("conformanceFromSlot", self.conformance_from, slot)?
+            .is_some_and(|from| slot >= from))
+    }
+
+    pub fn set_priority_burn_from(&mut self, slot: u64) {
+        self.priority_burn_from = Some(slot);
+    }
+
+    pub fn effective_priority_burn(&self, slot: u64) -> Result<bool> {
+        Ok(self.effective_slot("priorityBurnFromSlot", self.priority_burn_from, slot)?
+            .is_some_and(|from| slot >= from))
+    }
+
+    pub fn priority_burn_activation_at(&self, checkpoint: &ExecutorCheckpoint, slot: u64) -> Result<Option<u64>> {
+        let from = if self.rules_from.is_some_and(|from| slot >= from) {
+            crate::rules::effective_slot(&self.rules_state(&checkpoint.accounts)?.rules, "priorityBurnFromSlot", self.priority_burn_from, slot)
+        } else { self.priority_burn_from };
+        Ok(from.filter(|from| slot >= *from))
+    }
+
     pub fn set_credit_refund_from(&mut self, slot: u64) {
         self.credit_refund_from = Some(slot);
     }
@@ -2139,11 +2237,13 @@ impl SvmExecutor {
         self.apply_credits()?;
         self.prepare_credit_refunds(slot)?;
         self.prepare_fee_burn_epoch(slot)?;
+        let conformance = self.effective_conformance(slot)?;
+        let mut invalid_budgets = BTreeMap::new();
         let mut merged = BTreeMap::<String, ExecutionItem>::new();
         for item in items {
             // Recheck signed bytes at the execution boundary; a public header cannot
             // redirect fees or writable-account locks away from the signed message.
-            let checked = self.check_transaction(
+            let mut checked = self.check_transaction(
                 &item.transaction.bytes,
                 item.transaction.header.target_slot,
             )?;
@@ -2152,6 +2252,21 @@ impl SvmExecutor {
             }
             if self.executed.contains_key(&checked.header.id) {
                 continue;
+            }
+            // A delayed copy keeps its admission header. Schedule and price it under
+            // the rules of the bank that actually places it.
+            if conformance && checked.header.target_slot != slot && !self.effective_conformance(checked.header.target_slot)? {
+                let tx: VersionedTransaction = bincode::deserialize(&checked.bytes)?;
+                match agave_budget(&tx.message) {
+                    Ok((limit, price)) => {
+                        checked.header.compute_limit = limit;
+                        checked.header.priority_fee_per_cu = price.to_string();
+                        checked.signature_count = signature_count(&tx.message);
+                    }
+                    Err(error) => {
+                        invalid_budgets.insert(checked.header.id.clone(), error);
+                    }
+                }
             }
             let entry = merged
                 .entry(checked.header.id.clone())
@@ -2188,32 +2303,50 @@ impl SvmExecutor {
             })
             .collect();
         selection::sort_transactions(&mut ordered);
-        let expired: BTreeSet<String> = merged
-            .values()
-            .filter(|item| !self.blockhash_valid(&item.transaction.bytes))
-            .map(|item| item.transaction.header.id.clone())
+        let merged_order = ordered.iter()
+            .map(|candidate| merged[&candidate.id].transaction.header.clone())
             .collect();
+        let mut expired = BTreeSet::new();
+        let mut durable = BTreeMap::new();
+        for (id, item) in &merged {
+            let tx: VersionedTransaction = bincode::deserialize(&item.transaction.bytes)?;
+            if self.blockhash_slot(tx.message.recent_blockhash()).is_some() { continue }
+            if let Some((nonce, _)) = conformance.then(|| self.durable_nonce(&tx.message)).flatten() {
+                durable.insert(id.clone(), nonce);
+            } else {
+                expired.insert(id.clone());
+            }
+        }
         let mut charged_priority = BTreeMap::new();
-        let schedule = selection::select_with_fees(&ordered, self.track_capacity_cu, |candidate| {
-            if expired.contains(&candidate.id) {
-                return false;
-            }
-            let item = &merged[&candidate.id];
-            let amount = priority_fee(candidate.priority_fee_per_cu, candidate.compute_limit);
-            let Ok(amount) = amount else {
-                return false;
-            };
-            let payer =
-                Pubkey::from_str(&item.transaction.header.fee_payer).expect("Validated payer");
-            if self.debit(payer, amount, true).is_err() {
-                return false;
-            }
-            if self.distribute(amount, &item.source_proposers, FeeKind::Priority).is_err() {
-                return false;
-            }
-            charged_priority.insert(candidate.id.clone(), amount);
-            true
-        });
+        let priority_burn = self.effective_priority_burn(slot)?;
+        let priority_bps = if priority_burn { self.fees.priority_burn_bps } else { 0 };
+        let charge_on_placement = conformance || priority_burn;
+        let mut schedule = if charge_on_placement {
+            ordered.retain(|tx| !invalid_budgets.contains_key(&tx.id));
+            self.select_with_slot_fees(&ordered, &merged, &durable, &mut expired, &mut charged_priority, priority_bps)?
+        } else {
+            selection::select_with_fees(&ordered, self.track_capacity_cu, |candidate| {
+                if expired.contains(&candidate.id) {
+                    return false;
+                }
+                let item = &merged[&candidate.id];
+                let amount = priority_fee(candidate.priority_fee_per_cu, candidate.compute_limit);
+                let Ok(amount) = amount else {
+                    return false;
+                };
+                let payer =
+                    Pubkey::from_str(&item.transaction.header.fee_payer).expect("Validated payer");
+                if self.debit(payer, amount, true).is_err() {
+                    return false;
+                }
+                if self.distribute(amount, &item.source_proposers, FeeKind::Priority).is_err() {
+                    return false;
+                }
+                charged_priority.insert(candidate.id.clone(), amount);
+                true
+            })
+        };
+        schedule.rejected_ids.extend(invalid_budgets.keys().cloned());
         let mut results: Vec<ExecutionResult> = expired
             .iter()
             .map(|id| ExecutionResult {
@@ -2224,12 +2357,29 @@ impl SvmExecutor {
                 rpc_error: Some(serde_json::json!("BlockhashNotFound")),
                 inner_instructions: None,
                 error: Some("Blockhash expired before the transaction executed".into()),
+                base_fee_burned: 0,
+                priority_fee_burned: 0,
                 base_fee: 0,
                 priority_fee: 0,
                 before: AccountView::default(),
                 after: AccountView::default(),
             })
             .collect();
+        for (id, reason) in schedule.fee_rejected_ids.iter()
+            .filter(|id| !expired.contains(*id))
+            .map(|id| (id, solana_sdk::transaction::TransactionError::InsufficientFundsForFee))
+            .chain(invalid_budgets.iter().filter(|(id, _)| !expired.contains(*id))
+                .map(|(id, reason)| (id, reason.clone())))
+        {
+            let tx: VersionedTransaction = bincode::deserialize(&merged[id].transaction.bytes)?;
+            let before = self.account_view(tx.message.static_account_keys());
+            results.push(ExecutionResult {
+                id: id.clone(), success: false, logs: vec![], compute_units: 0,
+                rpc_error: Some(serde_json::to_value(&reason)?), inner_instructions: None,
+                error: Some(reason.to_string()), base_fee_burned: 0, priority_fee_burned: 0, base_fee: 0, priority_fee: 0,
+                after: before.clone(), before,
+            });
+        }
         for candidate in &ordered {
             if !schedule.selected_ids.contains(&candidate.id) {
                 continue;
@@ -2243,33 +2393,57 @@ impl SvmExecutor {
                 .context("Base fee overflow")?;
             let payer = Pubkey::from_str(&item.transaction.header.fee_payer)?;
             let tx: VersionedTransaction = bincode::deserialize(&item.transaction.bytes)?;
-            let keys = tx.message.static_account_keys().to_vec();
+            let mut keys = tx.message.static_account_keys().to_vec();
+            // If an earlier instruction closed the table, LiteSVM reports the load error.
+            let loaded = self.lookup_addresses(&tx.message, conformance).unwrap_or_default();
+            keys.extend(&loaded.writable);
+            keys.extend(&loaded.readonly);
             let mut before = self.account_view(&keys);
-            // The priority fee left the payer when the slot's selection ran.
+            before.loaded_addresses = loaded;
             before.lamports[0] += priority_fee;
-            let burned = u64::try_from(u128::from(base_fee) * u128::from(self.fees.base_burn_bps) / 10_000)?;
-            let backed = self.base_fee_burn_backed(burned)?;
-            let charge = if backed { self.debit(payer, base_fee, true) }
-                else { Err(anyhow!("Base fee would burn unbacked native ACRUX")) };
-            if let Err(error) = charge {
-                self.remember_executed(candidate.id.clone(), &item.transaction.bytes);
+            let base_fee_burned = burn_share(base_fee, self.fees.base_burn_bps);
+            let priority_fee_burned = burn_share(priority_fee, priority_bps);
+            if charge_on_placement {
+                before.lamports[0] += base_fee;
+            } else {
+                let burned = base_fee_burned;
+                let backed = self.fee_burn_backed(burned, 0)?;
+                let charge = if backed { self.debit(payer, base_fee, true) }
+                    else { Err(anyhow!("Base fee would burn unbacked native ACRUX")) };
+                if let Err(error) = charge {
+                    self.remember_executed(candidate.id.clone(), &item.transaction.bytes);
+                    results.push(ExecutionResult {
+                        id: candidate.id.clone(),
+                        success: false,
+                        logs: vec![],
+                        compute_units: 0,
+                        rpc_error: Some(serde_json::json!({"AcruxError": error.to_string()})),
+                        inner_instructions: None,
+                        error: Some(error.to_string()),
+                        base_fee_burned: 0,
+                        priority_fee_burned: 0,
+                        base_fee: 0,
+                        priority_fee,
+                        after: self.account_view(&keys),
+                        before,
+                    });
+                    continue;
+                }
+                self.record_fee_burn(burned)?;
+                self.distribute(base_fee - burned, &item.source_proposers, FeeKind::Base)?;
+            }
+            // Another selected transaction can change the authority or withdraw the nonce.
+            let nonce = durable.contains_key(&candidate.id).then(|| self.durable_nonce(&tx.message)).flatten();
+            if durable.contains_key(&candidate.id) && nonce.is_none() {
                 results.push(ExecutionResult {
-                    id: candidate.id.clone(),
-                    success: false,
-                    logs: vec![],
-                    compute_units: 0,
-                    rpc_error: Some(serde_json::json!({"AcruxError": error.to_string()})),
-                    inner_instructions: None,
-                    error: Some(error.to_string()),
-                    base_fee: 0,
-                    priority_fee,
-                    after: self.account_view(&keys),
-                    before,
+                    id: candidate.id.clone(), success: false, logs: vec![], compute_units: 0,
+                    rpc_error: Some(serde_json::json!("BlockhashNotFound")), inner_instructions: None,
+                    error: Some("Durable nonce is no longer valid".into()), base_fee_burned, priority_fee_burned, base_fee, priority_fee,
+                    after: self.account_view(&keys), before,
                 });
                 continue;
             }
-            self.record_base_fee_burn(burned)?;
-            self.distribute(base_fee - burned, &item.source_proposers, FeeKind::Base)?;
+            let signed_hash = *tx.message.recent_blockhash();
             let real_account = self
                 .svm
                 .get_account(&payer)
@@ -2317,6 +2491,8 @@ impl SvmExecutor {
                             compute_units: info.meta.compute_units_consumed,
                             rpc_error: None,
                             error: None,
+                            base_fee_burned,
+                            priority_fee_burned,
                             base_fee,
                             priority_fee,
                             before: AccountView::default(),
@@ -2331,6 +2507,8 @@ impl SvmExecutor {
                             compute_units: info.meta.compute_units_consumed,
                             rpc_error: Some(serde_json::json!({"AcruxError": "Execution would spend the fee-payer reserve"})),
                             error: Some("Execution would spend the fee-payer reserve".into()),
+                            base_fee_burned,
+                            priority_fee_burned,
                             base_fee,
                             priority_fee,
                             before: AccountView::default(),
@@ -2346,12 +2524,22 @@ impl SvmExecutor {
                     logs: error.meta.logs,
                     compute_units: error.meta.compute_units_consumed,
                     error: Some(error.err.to_string()),
+                    base_fee_burned,
+                    priority_fee_burned,
                     base_fee,
                     priority_fee,
                     before: AccountView::default(),
                     after: AccountView::default(),
                 },
             };
+            // Solana consumes a durable nonce even when a later instruction fails.
+            // LiteSVM 0.6.1 supplies the signed blockhash to the system program.
+            if let Some((key, data)) = nonce.filter(|_| !outcome.success) {
+                let mut account = self.svm.get_account(&key).context("Missing nonce account")?;
+                let next = NonceData::new(data.authority, DurableNonce::from_blockhash(&signed_hash), BASE_FEE_PER_SIGNATURE);
+                account.data = bincode::serialize(&NonceVersions::new(NonceState::Initialized(next)))?;
+                self.put(key, account)?;
+            }
             if outcome.success {self.record_peer_announcements(slot,peers)?;}
             if outcome.success && !rule_votes.is_empty() { if let Some(voter)=voter { self.record_rule_votes(slot,voter,rule_votes)?; } }
             let outcome = ExecutionResult { after: self.account_view(&keys), before, ..outcome };
@@ -2362,14 +2550,94 @@ impl SvmExecutor {
         self.close_fee_burn_epoch(slot)?;
         self.advance_blockhash(slot);
         Ok(SlotExecution {
-            merged_order: ordered
-                .iter()
-                .map(|candidate| merged[&candidate.id].transaction.header.clone())
-                .collect(),
+            merged_order,
             schedule,
             results,
             state_hash: self.state_hash(),
         })
+    }
+
+    fn select_with_slot_fees(
+        &mut self,
+        candidates: &[Candidate],
+        merged: &BTreeMap<String, ExecutionItem>,
+        durable: &BTreeMap<String, Pubkey>,
+        expired: &mut BTreeSet<String>,
+        charged_priority: &mut BTreeMap<String, u64>,
+        priority_bps: u16,
+    ) -> Result<Selection> {
+        use std::cell::{Cell, RefCell};
+        let capacity = self.track_capacity_cu;
+        let earnings_before = self.earnings.state.clone();
+        let mut accounts_before = BTreeMap::new();
+        let bank = RefCell::new(self);
+        // The selector calls both callbacks for the same candidate before advancing.
+        let pending = Cell::new(None);
+        let claimed_nonces = RefCell::new(BTreeSet::new());
+        let mut backing_error = None;
+        let mut settlement = Ok(());
+        let schedule = selection::select_with_deferred_fees(candidates, capacity, |candidate| {
+            if durable.get(&candidate.id).is_some_and(|nonce| claimed_nonces.borrow().contains(nonce)) {
+                expired.insert(candidate.id.clone());
+            }
+            if backing_error.is_some() || expired.contains(&candidate.id) { return false }
+            let bank = bank.borrow();
+            let tx = &merged[&candidate.id].transaction;
+            let payer = Pubkey::from_str(&tx.header.fee_payer).expect("Validated payer");
+            let Ok(priority) = priority_fee(candidate.priority_fee_per_cu, candidate.compute_limit) else { return false };
+            let Some(base) = tx.signature_count.checked_mul(bank.fees.base_fee_per_signature) else { return false };
+            let Some(total) = priority.checked_add(base) else { return false };
+            let base_burned = burn_share(base, bank.fees.base_burn_bps);
+            let priority_burned = burn_share(priority, priority_bps);
+            let burned = base_burned + priority_burned;
+            if bank.svm.get_balance(&payer).and_then(|lamports| lamports.checked_sub(total))
+                .is_none_or(|remaining| remaining < bank.fees.reserve_lamports)
+            {
+                return false;
+            }
+            match bank.fee_burn_backed(burned, priority_burned) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(error) => { backing_error = Some(error); return false }
+            }
+            pending.set(Some((payer, priority, base, base_burned, priority_burned)));
+            true
+        }, |candidate| {
+            if settlement.is_err() { return false }
+            let (payer, priority, base, base_burned, priority_burned) = pending.take().expect("Placement follows fee check");
+            let burned = base_burned + priority_burned;
+            let mut bank = bank.borrow_mut();
+            let sources = &merged[&candidate.id].source_proposers;
+            // Only these accounts can change during settlement. Save their original
+            // values once so an internal credit or burn error cannot leave partial fees.
+            let burn_accounts = bank.bridge.filter(|_| burned > 0)
+                .map(|bridge| [bridge_native(&bridge), bridge_fee_burn(&bridge)]);
+            for key in std::iter::once(payer)
+                .chain(sources.iter().map(|source| bank.proposers[source]))
+                .chain(burn_accounts.into_iter().flatten())
+            {
+                accounts_before.entry(key).or_insert_with(|| bank.accounts.get(&key).cloned());
+            }
+            settlement = (|| -> Result<()> {
+                bank.debit(payer, priority + base, true)?;
+                bank.distribute(priority - priority_burned, sources, FeeKind::Priority)?;
+                bank.record_fee_burn(burned)?;
+                bank.distribute(base - base_burned, sources, FeeKind::Base)?;
+                if let Some(nonce) = durable.get(&candidate.id) { claimed_nonces.borrow_mut().insert(*nonce); }
+                charged_priority.insert(candidate.id.clone(), priority);
+                Ok(())
+            })();
+            settlement.is_ok()
+        });
+        if let Some(error) = backing_error.or_else(|| settlement.err()) {
+            let bank = bank.into_inner();
+            for (key, previous) in accounts_before {
+                bank.put(key, previous.as_deref().cloned().unwrap_or_default())?;
+            }
+            bank.earnings.state = earnings_before;
+            return Err(error);
+        }
+        Ok(schedule)
     }
 
     fn account_view(&self, keys: &[Pubkey]) -> AccountView {
@@ -2395,6 +2663,16 @@ impl SvmExecutor {
         clock.unix_timestamp = 1_794_787_200 + (slot / 20) as i64;
         self.svm.set_sysvar(&clock);
         self.refresh(solana_sdk::sysvar::clock::id());
+        if self.effective_conformance(slot)? {
+            let mut history = Vec::with_capacity(self.recent.len().min(MAX_ENTRIES));
+            for &(hash, parent_slot) in self.recent.iter().rev() {
+                if history.last().is_some_and(|(previous, _)| *previous == parent_slot) { continue }
+                history.push((parent_slot, hash));
+                if history.len() == MAX_ENTRIES { break }
+            }
+            self.svm.set_sysvar(&SlotHashes::new(&history));
+            self.refresh(solana_sdk::sysvar::slot_hashes::id());
+        }
         Ok(())
     }
     fn debit(&mut self, key: Pubkey, amount: u64, preserve_reserve: bool) -> Result<()> {
@@ -2516,9 +2794,79 @@ pub struct Simulation {
     pub replaced: Option<String>,
 }
 
+fn legacy_checked_budget(message: &solana_sdk::message::VersionedMessage) -> Result<(u64, u64)> {
+    let keys = message.static_account_keys();
+    let mut compute_limit = None;
+    let mut price = None;
+    let mut normal_instructions = 0u64;
+    let compute_program = Pubkey::from_str("ComputeBudget111111111111111111111111111111")?;
+    for ix in message.instructions() {
+        let program = keys
+            .get(ix.program_id_index as usize)
+            .context("Bad program index")?;
+        if *program == compute_program {
+            match ix.data.as_slice() {
+                [2, rest @ ..] if rest.len() == 4 => {
+                    if compute_limit.is_some() {
+                        bail!("Duplicate compute limit");
+                    }
+                    compute_limit = Some(u32::from_le_bytes(rest.try_into().unwrap()) as u64);
+                }
+                [3, rest @ ..] if rest.len() == 8 => {
+                    if price.is_some() {
+                        bail!("Duplicate compute price");
+                    }
+                    price = Some(u64::from_le_bytes(rest.try_into().unwrap()));
+                }
+                // RequestHeapFrame and SetLoadedAccountsDataSizeLimit: the SVM applies them.
+                [1, rest @ ..] | [4, rest @ ..] if rest.len() == 4 => {}
+                _ => bail!("Unsupported compute budget instruction"),
+            }
+        } else {
+            normal_instructions += 1;
+        }
+    }
+    let compute_limit = compute_limit.unwrap_or((normal_instructions * 200_000).min(1_400_000));
+    if compute_limit == 0 || compute_limit > 1_400_000 {
+        bail!("Invalid compute limit");
+    }
+    Ok((compute_limit, price.unwrap_or(0)))
+}
+
+const SECP256R1_PROGRAM: Pubkey = solana_sdk::pubkey!("Secp256r1SigVerify1111111111111111111111111");
+
+fn signature_count(message: &solana_sdk::message::VersionedMessage) -> u64 {
+    let keys = message.static_account_keys();
+    let precompiles = [solana_sdk::ed25519_program::id(), solana_sdk::secp256k1_program::id(), SECP256R1_PROGRAM];
+    u64::from(message.header().num_required_signatures) + message.instructions().iter()
+        .filter(|ix| precompiles.contains(&keys[ix.program_id_index as usize]))
+        .map(|ix| u64::from(ix.data.first().copied().unwrap_or(0)))
+        .sum::<u64>()
+}
+
+// The caller has sanitized the program indexes.
+fn agave_budget(message: &solana_sdk::message::VersionedMessage)
+    -> std::result::Result<(u64, u64), solana_sdk::transaction::TransactionError>
+{
+    use solana_compute_budget_instruction::compute_budget_instruction_details::ComputeBudgetInstructionDetails;
+    use solana_sdk::feature_set::FeatureSet;
+    static FEATURES: std::sync::OnceLock<FeatureSet> = std::sync::OnceLock::new();
+    let instructions = message.instructions().iter().map(|ix| {
+        (&message.static_account_keys()[ix.program_id_index as usize], ix.into())
+    });
+    let limits: solana_compute_budget::compute_budget_limits::ComputeBudgetLimits =
+        ComputeBudgetInstructionDetails::try_from(instructions)?
+            .sanitize_and_convert_to_compute_budget_limits(FEATURES.get_or_init(FeatureSet::all_enabled))?;
+    Ok((u64::from(limits.compute_unit_limit), limits.compute_unit_price))
+}
+
 /// A message's compute limit and price per CU, read from its ComputeBudget instructions the way
 /// admission reads them.
-fn compute_budget(message: &solana_sdk::message::VersionedMessage) -> Result<(u64, u64)> {
+fn compute_budget(message: &solana_sdk::message::VersionedMessage, conformance: bool) -> Result<(u64, u64)> {
+    if conformance {
+        message.sanitize()?;
+        return Ok(agave_budget(message)?);
+    }
     let compute_program = Pubkey::from_str("ComputeBudget111111111111111111111111111111")?;
     let keys = message.static_account_keys();
     let (mut limit, mut price, mut normal) = (None, 0u64, 0u64);
@@ -2594,6 +2942,10 @@ fn subtract256(sum: &mut [u8; 32], rhs: &[u8; 32]) {
         borrow = i16::from(value < 0);
     }
 }
+
+#[cfg(test)]
+#[path = "conformance_tests.rs"]
+mod conformance_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2918,6 +3270,14 @@ mod tests {
         let paid = transfer(&executor,51,52); let rejected = executor.execute_slot(51,vec![paid]).unwrap().results.remove(0);
         assert_eq!(rejected.base_fee,0); assert!(!rejected.success);
         assert_eq!(executor.fee_burn_state().unwrap().unwrap().raw_burned_lamports,raw_before,"an unbacked fee is rejected before charging it");
+        executor.set_conformance_from(52);
+        let payer_before = executor.balance(&owner.pubkey().to_string()).unwrap();
+        let unbacked = item(&executor, solana_sdk::compute_budget::ComputeBudgetInstruction::set_compute_unit_price(1_000_000), 52);
+        let rejected = executor.execute_slot(52, vec![unbacked]).unwrap();
+        assert_eq!(rejected.schedule.fee_rejected_ids.len(), 1);
+        assert_eq!((rejected.results[0].base_fee, rejected.results[0].priority_fee), (0, 0));
+        assert_eq!(executor.balance(&owner.pubkey().to_string()).unwrap(), payer_before);
+        assert_eq!(executor.fee_burn_state().unwrap().unwrap().raw_burned_lamports, raw_before);
         executor.execute_slot(55,vec![]).unwrap();
         let supply = executor.native_supply().unwrap().unwrap();
         assert_eq!(supply.withdrawn_lamports + supply.fee_burned_lamports,supply.credited_lamports);
@@ -3240,7 +3600,8 @@ mod tests {
         for slot in [64,80,96] {executor.execute_slot(slot,vec![]).unwrap();}
         let supply=executor.native_supply().unwrap().unwrap();
         let change=|key:&str,slot:u64,min:&str| crate::rules::RuleChange {keys:[(key.to_string(),slot)].into(),min_version:min.into()};
-        let step=change("genesisStepFromSlot",128,"0.4.37");
+        let mut step=change("genesisStepFromSlot",128,"0.4.38");
+        step.keys.insert("conformanceFromSlot".into(), 128);
         for (identity,_) in &rule.genesis[..7] {executor.record_rule_votes(97,*identity,vec![step.clone()]).unwrap();}
         assert_eq!(executor.rules(&executor.checkpoint()).unwrap()[0].in_force_from_slot,None,"seven of twelve equal stakes is under 60%");
         executor.record_rule_votes(97,owner.pubkey(),vec![step.clone()]).unwrap();
@@ -3249,6 +3610,8 @@ mod tests {
         let passed=executor.rules(&executor.checkpoint()).unwrap().remove(0);
         assert_eq!((passed.voters.len(),passed.signed_stake*12,passed.in_force_from_slot),(8,passed.total_stake*8,Some(128)),"eight of twelve take force from the next boundary");
         assert_eq!(executor.native_supply().unwrap().unwrap().circulating_lamports,supply.circulating_lamports,"the rules account's rent joins the reserve");
+        assert!(!executor.effective_conformance(127).unwrap());
+        assert!(executor.effective_conformance(128).unwrap());
         // The rule switches the genesis step on, though the genesis rule names none.
         for slot in [112,128,144] {executor.execute_slot(slot,vec![]).unwrap();}
         assert_eq!(executor.genesis_weight(&executor.checkpoint(),5).unwrap(),Some(rule.genesis_stake_lamports));

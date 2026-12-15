@@ -306,6 +306,9 @@ pub(crate) fn load_follow_snapshot(mut snapshot: Value, genesis: &crate::genesis
     ensure!(stake_rule.is_none() || config.is_some(), "The snapshot is missing its public proposer configuration");
     if let Some(config) = &config { validate_proposer_config(config, genesis)?; }
     let mut executor = crate::execution::SvmExecutor::new(Vec::<(String, u64)>::new(), programs)?;
+    if let Some(slot) = std::env::var("ACRUX_CONFORMANCE_FROM_SLOT").ok().map(|s| s.parse()).transpose()? {
+        executor.set_conformance_from(slot);
+    }
     executor.set_placements(genesis.placements.clone());
     if let (Some(bridge), Some(config)) = (&genesis.bridge, &config) {
         let identities = config.identities.iter().map(|identity| {
@@ -320,6 +323,8 @@ pub(crate) fn load_follow_snapshot(mut snapshot: Value, genesis: &crate::genesis
         if let Some(native) = bridge.native_cutover()? { executor.set_native_cutover(native); } if let Some(slot) = bridge.native_mint_from_slot { executor.set_native_mint_from(slot); } if let Some(slot) = bridge.genesis_step_from_slot { executor.set_genesis_step_from(slot); } if let Some(slot) = bridge.rules_from_slot { executor.set_rules_from(slot); }
         if let Some(fee_burn) = bridge.fee_burn_activation()? { executor.set_fee_burn_config(fee_burn); }
         if let Some(slot) = bridge.credit_refund_activation()? { executor.set_credit_refund_from(slot); }
+        if let Some(slot) = bridge.conformance_activation()? { executor.set_conformance_from(slot); }
+        if let Some(slot) = bridge.priority_burn_activation()? { executor.set_priority_burn_from(slot); }
         if let Some((from_slot, genesis_stake_lamports)) = stake_rule {
             let identities = config.as_ref().context("Public proposer configuration is missing")?.identities.iter().map(|identity| identity.parse()).collect::<std::result::Result<Vec<_>, _>>()?;
             executor.set_stake_config(crate::execution::StakeConfig { from_slot, epoch_slots: bridge.epoch_slots, genesis_stake_lamports, identities });
@@ -763,6 +768,9 @@ pub async fn import(url: &str, store: &str, genesis: &str) -> Result<()> {
     let empty = state.accounts.iter().filter(|(_, a)| a.lamports == 0).count();
     state.accounts.extend(executables);
     let mut executor = SvmExecutor::from_state(&programs, state)?;
+    if let Some(slot) = std::env::var("ACRUX_CONFORMANCE_FROM_SLOT").ok().map(|s| s.parse()).transpose()? {
+        executor.set_conformance_from(slot);
+    }
     executor.set_placements(genesis.placements.clone());
     if let Some(bridge) = &genesis.bridge {
         executor.set_bridge(bridge.program);
@@ -770,6 +778,8 @@ pub async fn import(url: &str, store: &str, genesis: &str) -> Result<()> {
         if let Some(native) = bridge.native_cutover()? { executor.set_native_cutover(native); } if let Some(slot) = bridge.native_mint_from_slot { executor.set_native_mint_from(slot); } if let Some(slot) = bridge.genesis_step_from_slot { executor.set_genesis_step_from(slot); } if let Some(slot) = bridge.rules_from_slot { executor.set_rules_from(slot); }
         if let Some(fee_burn) = bridge.fee_burn_activation()? { executor.set_fee_burn_config(fee_burn); }
         if let Some(slot) = bridge.credit_refund_activation()? { executor.set_credit_refund_from(slot); }
+        if let Some(slot) = bridge.conformance_activation()? { executor.set_conformance_from(slot); }
+        if let Some(slot) = bridge.priority_burn_activation()? { executor.set_priority_burn_from(slot); }
         if let Some((from_slot, genesis_stake_lamports)) = bridge.stake_activation()? {
             let config: crate::protocol::ProposerConfig = serde_json::from_value(snapshot.get("proposerConfig").context("Public proposer configuration is missing")?.clone())?;
             validate_proposer_config(&config, &genesis)?;

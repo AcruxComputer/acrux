@@ -1,3 +1,4 @@
+import { decodeCblock } from './bridge-relayer/proof.js'
 // The bridge's read model: deposits, credits, withdrawals and releases, from the acrux_bridge
 // program on Solana (SOLANA_RPC_URL) and on Acrux (the gateway), read every BRIDGE_POLL_SECONDS.
 // Deposit and withdrawal records are read once, by sequence; what changes after (credited,
@@ -99,7 +100,10 @@ export class BridgeReader {
   private async programAccounts(name: string) {
     const discriminator = coder.accountDiscriminator(name)
     const result = await this.rpc(this.solanaUrl, 'getProgramAccounts', [this.program!.toBase58(), { encoding: 'base64', commitment: 'finalized', filters: [{ memcmp: { offset: 0, bytes: discriminator.toString('base64'), encoding: 'base64' } }] }])
-    return (result as any[]).map(a => ({ address: a.pubkey as string, value: coder.decode(name, Buffer.from(a.account.data[0], 'base64')) }))
+    return (result as any[]).map(a => {
+      const data = Buffer.from(a.account.data[0], 'base64')
+      return { address: a.pubkey as string, value: name === 'Cblock' ? decodeCblock(coder, data) : coder.decode(name, data) }
+    })
   }
 
   private async *records(url: string, seed: string, name: string, first: number, end: number) {

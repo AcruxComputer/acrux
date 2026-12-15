@@ -9,8 +9,8 @@ import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID, g
 import { createJournal, type KeeperTxRow } from '../engines/keeper/journal.js'
 import { prismaKeeperStore } from '../engines/keeper/prisma-store.js'
 import type { BridgeRelayerConfig } from './config.js'
-import { attestInstruction, exact, outboxProof, readProof, u64, type Entry, type Proof } from './proof.js'
-import { attestationBatches, pendingFinalityStore } from './transactions.js'
+import { attestInstruction, decodeCblock, exact, outboxProof, readProof, u64, type Entry, type Proof } from './proof.js'
+import { attestationBatches, pendingFinalityStore, voted, findUpgradeBuffer, upgradeAuthority, upgradeRecord, upgradeInstruction } from './transactions.js'
 
 /** An error's message for the log, with any URL (which may carry an RPC key) left out. */
 export const reason = (error: unknown) => error instanceof Error ? `${error.name}: ${error.message.replace(/https?:\/\/\S+/g, '<url>')}` : 'Error'
@@ -45,7 +45,7 @@ export function bridgeConnection(url: string) {
 type Finality = 'confirmed' | 'finalized'
 
 type ValidatorSet = { epoch: BN; validators: { key: PublicKey; stake: BN }[]; payer: PublicKey }
-type Cblock = { slot: BN; epoch: BN; hash: number[]; certified: boolean; notar: number; finalize: number; payer: PublicKey }
+type Cblock = { slot: BN; epoch: BN; hash: number[]; certified: boolean; notar: number[]; finalize: number[]; legacy?: boolean; payer: PublicKey }
 type Withdrawal = { sequence: BN; recipient: PublicKey; solana_mint: PublicKey; amount: BN; slot: BN }
 
 export function createBridgeRelayer(options: { config: BridgeRelayerConfig; signer: Keypair; db: PrismaClient; isLeader: () => boolean; log: (entry: Record<string, unknown>) => void }) {
@@ -73,6 +73,7 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
 
   function decode<T>(name: string, info: AccountInfo<Buffer>): T {
     if (!info.owner.equals(config.program) || info.executable) throw new Error(`Invalid bridge ${name} owner.`)
+    if (name === 'Cblock') return decodeCblock(coder, info.data) as T
     return coder.decode<T>(name, info.data)
   }
   async function account<T>(connection: Connection, address: PublicKey, name: string, commitment: Finality = 'confirmed'): Promise<T | null> {
@@ -103,15 +104,15 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
     await db.bridgeRelayerState.upsert({ where: { program: programName }, create: { program: programName, wallet, lamports, ...patch }, update: { wallet, lamports, ...patch } })
   }
   type ProofSelector = { consensusSlot: number } | { epoch: number } | { latest: true }
-  function proof(params: { feeBurnEpoch: number }): Promise<Proof | null>
+  function proof(params: { feeBurnEpoch: number } | { upgradeFromCblock: number }): Promise<Proof | null>
   function proof(params: ProofSelector): Promise<Proof>
-  async function proof(params: ProofSelector | { feeBurnEpoch: number }): Promise<Proof | null> {
+  async function proof(params: ProofSelector | { feeBurnEpoch: number } | { upgradeFromCblock: number }): Promise<Proof | null> {
     const response = await fetch(config.gatewayUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getCblockProof', params }), signal: AbortSignal.timeout(RPC_MS) })
     if (!response.ok) throw new Error('Gateway proof request failed.')
     const body = await response.json() as { result?: unknown; error?: unknown }
     if (body.error || body.result === undefined) throw new Error('Gateway does not hold the requested finalized proof.')
     if (body.result === null) {
-      if ('feeBurnEpoch' in params) return null
+      if ('feeBurnEpoch' in params || 'upgradeFromCblock' in params) return null
       throw new Error('Gateway does not hold the requested finalized proof.')
     }
     const parsed = readProof(body.result, epochSlots, chainId)
@@ -120,6 +121,7 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
       const expected = (params.feeBurnEpoch + 1) * (epochSlots / 4) - 1
       if (!Number.isSafeInteger(expected) || parsed.consensusSlot !== expected) throw new Error('Gateway returned another fee burn epoch ending.')
     }
+    if ('upgradeFromCblock' in params && (parsed.consensusSlot < params.upgradeFromCblock || !parsed.entries.some(entry => entry.kind === 'upgrade'))) throw new Error('Gateway returned another upgrade cblock.')
     return parsed
   }
   async function acknowledgeSavedCursor(nextWithdrawalSequence: number) {
@@ -221,7 +223,7 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
         } else {
           // A finalized post/attest/close can need a new generation after its cblock was closed
           // and reposted. A completed money action's permanent bit cannot disappear.
-          if (status.confirmationStatus !== 'finalized' || ['bridge_released', 'bridge_fee_burned', 'bridge_refunded'].includes(event)) throw new Error('Bridge transaction effect is not visible; reconcile its original bytes next tick.')
+          if (status.confirmationStatus !== 'finalized' || ['bridge_released', 'bridge_fee_burned', 'bridge_refunded', 'bridge_upgraded'].includes(event)) throw new Error('Bridge transaction effect is not visible; reconcile its original bytes next tick.')
           await store.update(journalKey, { state: 'expired' })
         }
       }
@@ -232,7 +234,7 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
         await receipt(completed, commitment)
         // Confirmed execution establishes intermediate writes; money actions also check
         // their permanent bitmap at finality before being reported complete.
-        if (['bridge_released', 'bridge_fee_burned', 'bridge_refunded'].includes(event) && !await applied(commitment)) throw new Error('Finalized bridge replay bit is missing.')
+        if (['bridge_released', 'bridge_fee_burned', 'bridge_refunded', 'bridge_upgraded'].includes(event) && !await applied(commitment)) throw new Error('Finalized bridge replay bit is missing.')
       }
       log({ event, ...fields, signature: completed.signature, commitment, ...(resumed ? { resumed: true } : {}) })
     } catch (error) {
@@ -240,6 +242,11 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
       throw error
     }
     await report({ lastRelayedAt: new Date() })
+  }
+  async function widenCblock(cblock: PublicKey, hash: number[]) {
+    await action('bridge_cblock_widened', `widen:${cblock.toBase58()}`, { cblock: cblock.toBase58() }, async () => [
+      await program.methods.widenCblock(hash).accountsStrict({ payer: signer.publicKey, cblock, systemProgram: SystemProgram.programId }).instruction(),
+    ], async commitment => (await account<Cblock>(solana, cblock, 'Cblock', commitment))?.legacy === false)
   }
   async function certify(proof: Proof) {
     const hash = Buffer.from(proof.hash, 'hex'), cblock = pda(Buffer.from('cblock'), hash)
@@ -250,19 +257,21 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
       state = await account<Cblock>(solana, cblock, 'Cblock')
       if (!state) throw new Error('Posted bridge cblock is missing.')
     }
+    if (state.legacy) await widenCblock(cblock, state.hash)
     if (!state.certified) {
       const set = await account<ValidatorSet>(solana, setPda(epoch), 'ValidatorSet')
       if (!set || set.validators.length !== proof.validators.length || set.validators.some((v, i) => !v.key.equals(proof.validators[i]) || v.stake.toString() !== proof.stakes[i])) throw new Error('Gateway validators differ from the certified validator set.')
       const { kind, batches } = attestationBatches(proof, state)
-      // These transactions only OR distinct vote bits; none depends on another batch's write.
-      const results = await Promise.allSettled(batches.map(batch => action('bridge_attested', `attest:${proof.hash}:${kind}:${batch.map(v => v.validator).join(',')}`, { cblock: proof.consensusSlot, epoch, kind, signatures: batch.length }, async () => [
-        attestInstruction(proof, batch),
-        await program.methods.attestCblock().accountsStrict({ bridge, cblock, set: setPda(epoch), instructions: SYSVAR_INSTRUCTIONS_PUBKEY }).instruction(),
-      ], async commitment => {
-        const counted = await account<Cblock>(solana, cblock, 'Cblock', commitment)
-        return !!counted && (counted.certified || batch.every(vote => !!(counted[kind] >>> vote.validator & 1)))
-      })))
-      for (const result of results) if (result.status === 'rejected') throw result.reason
+      // Run attestation batches sequentially to stay within public Solana RPC rate limits.
+      for (const batch of batches) {
+        await action('bridge_attested', `attest:${proof.hash}:${kind}:${batch.map(v => v.validator).join(',')}`, { cblock: proof.consensusSlot, epoch, kind, signatures: batch.length }, async () => [
+          attestInstruction(proof, batch),
+          await program.methods.attestCblock().accountsStrict({ bridge, cblock, set: setPda(epoch), instructions: SYSVAR_INSTRUCTIONS_PUBKEY }).instruction(),
+        ], async commitment => {
+          const counted = await account<Cblock>(solana, cblock, 'Cblock', commitment)
+          return !!counted && (counted.certified || batch.every(vote => voted(counted[kind], vote.validator)))
+        })
+      }
       state = await account<Cblock>(solana, cblock, 'Cblock')
       if (!state) throw new Error('Attested bridge cblock is missing.')
       if (!state.certified) throw new Error('Gateway proof does not carry enough stake to certify its cblock.')
@@ -541,9 +550,50 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
   async function closeCblock(cblock: PublicKey, slot: number) {
     await action('bridge_account_closed', `close-cblock:${cblock.toBase58()}`, { account: cblock.toBase58(), kind: 'cblock', cblock: slot }, async () => [await program.methods.closeCblock().accountsStrict({ payer: signer.publicKey, cblock }).instruction()], async commitment => !await account<Cblock>(solana, cblock, 'Cblock', commitment))
   }
+  let nextUpgradeCblock = 0
+  async function relayUpgrades(proof: Proof, spill: PublicKey) {
+    let cblock: PublicKey | undefined
+    const authority = upgradeAuthority(config.program)
+    for (const [index, entry] of proof.entries.entries()) {
+      if (entry.kind !== 'upgrade') continue
+      const record = upgradeRecord(config.program, entry)
+      const readRecord = async (commitment: Finality) => {
+        const info = await solana.getAccountInfo(record, { commitment, minContextSlot: commitment === 'finalized' ? solanaFinalizedSlot : solanaConfirmedSlot })
+        if (!info || info.owner.equals(SystemProgram.programId) && !info.data.length && !info.executable) return null
+        return decode<{ program: PublicKey; buffer_hash: number[]; nonce: BN }>('UpgradeRecord', info)
+      }
+      const matches = (used: NonNullable<Awaited<ReturnType<typeof readRecord>>>) =>
+        used.nonce.eq(entry.nonce) && used.program.equals(entry.program) && Buffer.from(used.buffer_hash).equals(entry.bufferHash)
+      const used = await readRecord('finalized')
+      const key = `upgrade:${entry.nonce.toString()}`
+      if (used && !matches(used)) {
+        log({ event: 'bridge_upgrade_nonce_used', nonce: entry.nonce.toString(), cblock: proof.consensusSlot })
+        continue
+      }
+      if (!used) {
+        cblock ??= await certify(proof)
+        const address = cblock
+        await action('bridge_upgraded', key, { program: entry.program.toBase58(), nonce: entry.nonce.toString() }, async () => {
+          const buffer = await findUpgradeBuffer(solana, authority, entry.bufferHash, config.upgradeBuffer)
+          if (!buffer) throw new Error('Waiting for a loader buffer matching the certified upgrade.')
+          return [await upgradeInstruction(program, signer.publicKey, address, proof, index, buffer, spill)]
+        }, async commitment => {
+          const record = await readRecord(commitment)
+          return !!record && matches(record)
+        }, 'finalized')
+      }
+      const journalKey = `bridge:${programName}:${key}`
+      const previous = await store.get(journalKey)
+      if (previous?.state === 'signed') {
+        own()
+        await store.update(journalKey, { state: 'confirmed', error: null }, previous.signature)
+      }
+    }
+  }
+
   async function runCycle() {
     own()
-    const state = await account<{ epoch_slots: BN; chain_id: number[] }>(solana, bridge, 'Bridge')
+    const state = await account<{ epoch_slots: BN; chain_id: number[]; authority: PublicKey }>(solana, bridge, 'Bridge')
     if (!state) throw new Error('Initialize the bridge and seed its validator set before starting the relayer.')
     epochSlots = exact(state.epoch_slots, 'bridge epoch length')
     chainId = Buffer.from(state.chain_id)
@@ -581,6 +631,23 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
       const relay = newestEpoch === currentEpoch ? latest : firstFeeBurnEpoch !== null && newestEpoch >= firstFeeBurnEpoch ? await epochEnd(newestEpoch) ?? await proof({ epoch: newestEpoch }) : await proof({ epoch: newestEpoch })
       await handOff(relay, newestEpoch + 1)
       newestEpoch++
+    }
+    let pendingUpgradeSlot: number | null = null
+    const head = latest.latestUpgradeCblock ?? (latest.entries.some(entry => entry.kind === 'upgrade') ? latest.consensusSlot : -1)
+    for (let count = 0; nextUpgradeCblock <= head; count++) {
+      pendingUpgradeSlot = nextUpgradeCblock
+      if (count >= config.maxSavedCblocksPerCycle) break
+      try {
+        const next = await proof({ upgradeFromCblock: nextUpgradeCblock })
+        if (!next || next.consensusSlot > latest.consensusSlot) break
+        pendingUpgradeSlot = next.consensusSlot
+        await relayUpgrades(next, state.authority)
+        nextUpgradeCblock = next.consensusSlot + 1
+        pendingUpgradeSlot = null
+      } catch (error) {
+        log({ event: 'bridge_upgrade_deferred', cblock: pendingUpgradeSlot, error: reason(error) })
+        break
+      }
     }
     let burnFailure: { error: unknown } | null = null
     if (nextFeeBurnEpoch !== null) {
@@ -788,21 +855,19 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
     // Retire only a bounded number of intermediate receipts, after all payout phases. Actions
     // required by a handoff recover their own original bytes before this housekeeping runs.
     const pending = await db.keeperTransaction.findMany({
-      where: { state: 'signed', key: { startsWith: `bridge:${programName}:`, not: { startsWith: `bridge:${programName}:fee-burn:` } }, NOT: [{ key: { startsWith: `bridge:${programName}:release:` } }, { key: { startsWith: `bridge:${programName}:refund:` } }] },
+      where: { state: 'signed', key: { startsWith: `bridge:${programName}:`, not: { startsWith: `bridge:${programName}:fee-burn:` } }, NOT: [{ key: { startsWith: `bridge:${programName}:release:` } }, { key: { startsWith: `bridge:${programName}:refund:` } }, { key: { startsWith: `bridge:${programName}:upgrade:` } }] },
       orderBy: [{ createdAt: 'asc' }, { key: 'asc' }], take: config.maxRetryWithdrawalsPerCycle,
     })
-    const resumed = await Promise.allSettled(pending.map(async row => {
-      const event = ({ post: 'bridge_cblock_posted', attest: 'bridge_attested', handoff: 'bridge_handed_on', 'close-cblock': 'bridge_account_closed', 'close-set': 'bridge_account_closed' } as Record<string, string>)[row.key.split(':')[2]]
+    for (const row of pending) {
+      const event = ({ widen: 'bridge_cblock_widened', post: 'bridge_cblock_posted', attest: 'bridge_attested', handoff: 'bridge_handed_on', 'close-cblock': 'bridge_account_closed', 'close-set': 'bridge_account_closed' } as Record<string, string>)[row.key.split(':')[2]]
       try {
         if (await journal.follow(row.key) !== 'confirmed') throw new Error('Bridge transaction confirmation deadline exceeded.')
         await receipt(row, 'confirmed')
         log({ event, actionKey: row.key, signature: row.signature, commitment: 'confirmed', resumed: true })
       } catch (error) {
         log({ event: `${event}_failed`, actionKey: row.key, error: reason(error) })
-        throw error
       }
-    }))
-    for (const result of resumed) if (result.status === 'rejected') throw result.reason
+    }
     // Keep the accounts needed by recorded unpaid payouts or either unscanned suffix. A
     // parked payout in an old epoch must not hold unrelated accounts and their rent.
     const unpaid = await db.bridgeUnpaidWithdrawal.findMany({ where: { program: programName }, select: { cblock: true, epoch: true } })
@@ -814,14 +879,17 @@ export function createBridgeRelayer(options: { config: BridgeRelayerConfig; sign
       if (!cblock.address.equals(pda(Buffer.from('cblock'), Buffer.from(cblock.value.hash)))) throw new Error('Cblock PDA differs.')
       const slot = exact(cblock.value.slot, 'cblock slot')
       const pendingFeeBurn = nextFeeBurnEpoch !== null && Math.floor(slot * 4 / epochSlots) >= nextFeeBurnEpoch && (slot + 1) * 4 % epochSlots === 0
-      if (pendingFeeBurn || keptCblocks.has(slot) || unscannedCblock !== null && slot >= unscannedCblock || unscannedRefundCblock !== null && slot >= unscannedRefundCblock) continue
-      if (cblock.value.payer.equals(signer.publicKey)) await closeCblock(cblock.address, slot)
+      if (pendingUpgradeSlot !== null && slot >= pendingUpgradeSlot || pendingFeeBurn || keptCblocks.has(slot) || unscannedCblock !== null && slot >= unscannedCblock || unscannedRefundCblock !== null && slot >= unscannedRefundCblock) continue
+      if (cblock.value.payer.equals(signer.publicKey)) {
+        if (cblock.value.legacy) await widenCblock(cblock.address, cblock.value.hash)
+        await closeCblock(cblock.address, slot)
+      }
     }
     sets = await programAccounts<ValidatorSet>('ValidatorSet', 'finalized')
     const newestFinalizedEpoch = sets.length ? Math.max(...sets.map(set => exact(set.value.epoch, 'validator epoch'))) : null
     for (const set of sets) {
       const epoch = exact(set.value.epoch, 'validator epoch')
-      if (newestFinalizedEpoch === null || epoch + 1 >= newestFinalizedEpoch || epoch >= currentEpoch || nextFeeBurnEpoch !== null && epoch >= nextFeeBurnEpoch || keptEpochs.has(epoch) || unscannedEpoch !== null && epoch >= unscannedEpoch || unscannedRefundEpoch !== null && epoch >= unscannedRefundEpoch || !set.value.payer.equals(signer.publicKey)) continue
+      if (pendingUpgradeSlot !== null && epoch >= Math.floor(pendingUpgradeSlot * 4 / epochSlots) || newestFinalizedEpoch === null || epoch + 1 >= newestFinalizedEpoch || epoch >= currentEpoch || nextFeeBurnEpoch !== null && epoch >= nextFeeBurnEpoch || keptEpochs.has(epoch) || unscannedEpoch !== null && epoch >= unscannedEpoch || unscannedRefundEpoch !== null && epoch >= unscannedRefundEpoch || !set.value.payer.equals(signer.publicKey)) continue
       await action('bridge_account_closed', `close-set:${epoch}`, { account: set.address.toBase58(), kind: 'validator_set', epoch }, async () => [await program.methods.closeValidatorSet().accountsStrict({ payer: signer.publicKey, set: set.address, newest: setPda(newestFinalizedEpoch) }).instruction()], async commitment => !await account<ValidatorSet>(solana, set.address, 'ValidatorSet', commitment))
     }
     await report(newestFinalizedEpoch === null ? {} : { lastHandedEpoch: BigInt(newestFinalizedEpoch) })

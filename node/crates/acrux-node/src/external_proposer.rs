@@ -343,6 +343,9 @@ pub(crate) fn rpc(request:RpcRequest,member:Option<&mut MemberProposer>,executor
                 let bytes=if arg(1)["encoding"]=="base64"{B64.decode(encoded)?}else{bs58::decode(encoded).into_vec()?};
                 let valid=executor.validate_transaction(&bytes,slot.checked_add(1).context("Target slot overflow")?)?;
                 if arg(1)["skipPreflight"]!=json!(true) {
+                    if executor.effective_conformance(valid.header.target_slot)? {
+                        ensure!(executor.can_pay_quoted_fee(&valid, 1)?, "Transaction simulation failed: InsufficientFundsForFee");
+                    }
                     let limits=crate::limits::limits();
                     ensure!(limits.simulation_ready(Some(request.client)),"RATE_LIMITED: simulation budget exceeded");
                     let simulation=executor.simulate(&bytes,true,false)?;

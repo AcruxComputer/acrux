@@ -53,7 +53,7 @@ log('trip_started', { holder: holder.publicKey.toBase58(), program: programId.to
 // 1. Deposit on Solana to the same key on Acrux.
 const sequence = (await onSolana.account.bridge.fetch(bridge)).deposits
 const deposit = await onSolana.methods.deposit(new anchor.BN(amount.toString()), holder.publicKey).accountsStrict({
-  depositor: holder.publicKey, bridge, mint, allowed: allowed(mint), source,
+  depositor: holder.publicKey, bridge, mint, ceiling: pda(Buffer.from('ceiling'), mint.toBuffer()), allowed: allowed(mint), source,
   vault: pda(Buffer.from('vault'), mint.toBuffer()), record: pda(Buffer.from('deposit'), u64(sequence)),
   tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
   eventAuthority: pda(Buffer.from('__event_authority')), program: programId,

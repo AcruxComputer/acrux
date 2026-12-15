@@ -120,6 +120,7 @@ pub struct GatewayState {
     pub cblock_proofs: BTreeMap<u64, Value>,
     /// Archived payloads stay in redb; only published slots/epochs/sequences are indexed here.
     pub bridge_archive: Option<Arc<crate::bridge::ProofArchiveStore>>,
+    pub upgrade_cblocks: std::collections::BTreeSet<u64>,
     pub archived_refunds: BTreeMap<u64, crate::bridge::ArchivedRefund>,
     pub archived_withdrawals: BTreeMap<u64, Vec<u64>>,
     pub epoch_cblock_proofs: BTreeMap<u64, u64>,
@@ -166,6 +167,7 @@ impl GatewayState {
             follower_earliest_slot: None,
             cblock_proofs: BTreeMap::new(),
             bridge_archive: None,
+            upgrade_cblocks: Default::default(),
             archived_refunds: BTreeMap::new(),
             archived_withdrawals: BTreeMap::new(),
             epoch_cblock_proofs: BTreeMap::new(),
@@ -440,14 +442,17 @@ async fn rpc_one(state: SharedGateway, client: std::net::IpAddr, request: Value)
         "getValidatorEarnings" | "getValidatorEarningsEpochs" => earnings_read(&state,method,&params).await,
         "getCblockProof" => {
             let state = state.read().await;
-            let selectors = [params.get("consensusSlot"), params.get("epoch"), params.get("latest"), params.get("feeBurnEpoch")].iter().filter(|selector| selector.is_some()).count();
+            let selectors = [params.get("consensusSlot"), params.get("epoch"), params.get("latest"), params.get("feeBurnEpoch"), params.get("upgradeFromCblock")].iter().filter(|selector| selector.is_some()).count();
             let slot = params.get("consensusSlot").and_then(safe_integer);
             let epoch = params.get("epoch").and_then(safe_integer);
             let fee_burn_epoch = params.get("feeBurnEpoch").and_then(safe_integer);
-            if selectors != 1 || (slot.is_none() && epoch.is_none() && fee_burn_epoch.is_none() && params.get("latest") != Some(&Value::Bool(true))) {
-                Err(("INVALID_INPUT", "Give exactly one of consensusSlot, epoch, feeBurnEpoch, or latest: true."))
+            let upgrade_from = params.get("upgradeFromCblock").and_then(safe_integer);
+            if selectors != 1 || (upgrade_from.is_none() && slot.is_none() && epoch.is_none() && fee_burn_epoch.is_none() && params.get("latest") != Some(&Value::Bool(true))) {
+                Err(("INVALID_INPUT", "Give exactly one of consensusSlot, epoch, feeBurnEpoch, upgradeFromCblock, or latest: true."))
             } else {
-                let selected = if let Some(slot) = slot {
+                let selected = if let Some(from) = upgrade_from {
+                    Ok(state.upgrade_cblocks.range(from..).next().copied())
+                } else if let Some(slot) = slot {
                     Ok(Some(slot))
                 } else if let Some(epoch) = epoch {
                     Ok(state.epoch_cblock_proofs.get(&epoch).copied().or_else(|| {
@@ -465,7 +470,7 @@ async fn rpc_one(state: SharedGateway, client: std::net::IpAddr, request: Value)
                 } else {
                     Ok(state.cblock_proofs.keys().next_back().into_iter().chain(state.archived_withdrawals.keys().next_back()).max().copied())
                 };
-                match selected {
+                let result = match selected {
                     Err(error) => Err(error),
                     Ok(Some(slot)) => match state.cblock_proofs.get(&slot) {
                         Some(proof) => Ok(proof.clone()),
@@ -479,8 +484,15 @@ async fn rpc_one(state: SharedGateway, client: std::net::IpAddr, request: Value)
                         None if fee_burn_epoch.is_some() && state.finalized_cblock.is_some_and(|head| head > slot) => Ok(Value::Null),
                         None => Err(("NOT_FOUND", "No finalized bridge proof is held for this selector.")),
                     },
+                    Ok(None) if upgrade_from.is_some() => Ok(Value::Null),
                     Ok(None) => Err(("NOT_FOUND", "No finalized bridge proof is held for this selector.")),
-                }
+                };
+                result.map(|mut proof| {
+                    if params.get("latest") == Some(&Value::Bool(true)) {
+                        if let Some(slot) = state.upgrade_cblocks.last() { proof["latestUpgradeCblock"] = json!(slot); }
+                    }
+                    proof
+                })
             }
         },
         "getFacts" => {
@@ -797,7 +809,7 @@ async fn fee_burn_page(state: &SharedGateway, params: &Value) -> std::result::Re
     };
     let Some(burns) = burns else {
         return Ok(json!({"program":program,"mint":null,"nativeFromSlot":null,"epochSlots":epoch_slots,
-            "items":[],"nextCursor":null,"feeBurnedBaseUnits":"0"}));
+            "items":[],"nextCursor":null,"feeBurnedBaseUnits":"0","burnedLamports":"0","baseFeeBurnedLamports":"0","priorityFeeBurnedLamports":"0"}));
     };
     tokio::task::spawn_blocking(move || -> Result<Value> {
         use base64::{engine::general_purpose::STANDARD,Engine};

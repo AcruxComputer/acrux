@@ -51,7 +51,7 @@ function postRow(c, state = 'confirmed') {
 // Solana holds the bridge account and whatever Cblock accounts `live` names; the gateway holds nothing.
 let live = []
 const bridgeData = await accounts.encode('Bridge', { deposits: new BN(0), bump: 255, authority: payer.publicKey, epoch_slots: new BN(epochSlots), first_epoch: new BN(0), seeded: true, chain_id: Array(32).fill(1) })
-const cblockAccount = async c => ({ pubkey: c.address.toBase58(), account: { data: [(await accounts.encode('Cblock', { slot: new BN(c.slot), epoch: new BN(Math.floor(c.slot * 4 / epochSlots)), hash: [...c.hash], outbox_root: [...c.outboxRoot], notar: 0, finalize: 0, certified: true, payer: payer.publicKey })).toString('base64'), 'base64'] } })
+const cblockAccount = async c => ({ pubkey: c.address.toBase58(), account: { data: [(await accounts.encode('Cblock', { slot: new BN(c.slot), epoch: new BN(Math.floor(c.slot * 4 / epochSlots)), hash: [...c.hash], outbox_root: [...c.outboxRoot], notar: Array(32).fill(0), finalize: Array(32).fill(0), certified: true, payer: payer.publicKey })).toString('base64'), 'base64'] } })
 const bridgeAddress = pda(Buffer.from('bridge')).toBase58()
 function rpc(port, answer) {
   const server = createServer((req, res) => {

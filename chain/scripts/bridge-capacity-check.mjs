@@ -111,7 +111,7 @@ try {
   const source = getAssociatedTokenAddressSync(mint, user.publicKey)
   const sequence = (await solanaBridge.account.bridge.fetch(bridge)).deposits
   await send(solana, await solanaBridge.methods.deposit(new anchor.BN(3_000_000), user.publicKey).accountsStrict({
-    depositor: user.publicKey, bridge, mint, source, record: pda(Buffer.from('deposit'), u64(sequence)), allowed: allowed(mint),
+    depositor: user.publicKey, bridge, mint, source, record: pda(Buffer.from('deposit'), u64(sequence)), ceiling: pda(Buffer.from('ceiling'), mint.toBuffer()), allowed: allowed(mint),
     vault: pda(Buffer.from('vault'), mint.toBuffer()), tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
     eventAuthority: pda(Buffer.from('__event_authority')), program: programId,
   }).instruction())

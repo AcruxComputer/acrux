@@ -16,7 +16,7 @@ import {
   createInitializeMintInstruction, createMintToInstruction, getAssociatedTokenAddressSync,
   unpackAccount,
 } from '@solana/spl-token'
-import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
+import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js'
 import { chainDir, DEV_SEED, devKeypair } from './dev-keys.mjs'
 import { bridgeProgram, chainTag, decodeEntry, pdas, programData, relay, seed } from './bridge-relay.mjs'
 
@@ -107,7 +107,7 @@ async function freePorts() {
 async function deposit(amount) {
   const sequence = (await onSolana.account.bridge.fetch(addresses.bridge)).deposits
   const instruction = await onSolana.methods.deposit(new anchor.BN(amount.toString()), holder.publicKey).accountsStrict({
-    depositor: authority.publicKey, bridge: addresses.bridge, mint, allowed: addresses.allowed(mint), source,
+    depositor: authority.publicKey, bridge: addresses.bridge, mint, ceiling: addresses.ceiling(mint), allowed: addresses.allowed(mint), source,
     vault: pda(Buffer.from('vault'), mint.toBuffer()), record: pda(Buffer.from('deposit'), u64(sequence)),
     tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
     eventAuthority: pda(Buffer.from('__event_authority')), program,
@@ -135,7 +135,7 @@ try {
     createMintToInstruction(mint, source, authority.publicKey, depositAmount, [], TOKEN_PROGRAM_ID),
   ], authority, [mintKeypair])
   runDir = mkdtempSync(join(target, 'native-fee-burn-check-'))
-  const rule = { program: program.toBase58(), fromSlot: 0, epochSlots, chainId, nativeFromSlot, nativeMint: mint.toBase58(), nativeScale: Number(scale), feeBurnFromSlot: nativeFromSlot }
+  const rule = { program: program.toBase58(), fromSlot: 0, epochSlots, chainId, nativeFromSlot, nativeMint: mint.toBase58(), nativeScale: Number(scale), feeBurnFromSlot: nativeFromSlot, priorityBurnFromSlot: nativeFromSlot }
   writeFileSync(join(runDir, 'bridge.json'), JSON.stringify(rule))
   mkdirSync(join(runDir, 'placements'))
   for (const name of ['acrux-bridge.json', 'acrux-bridge-native.json']) {
@@ -179,13 +179,18 @@ try {
   const destination = Keypair.generate().publicKey
   const signatures = [], receipts = []
   for (let i = 0; i < 3; i++) {
-    const signature = await send(acrux, [SystemProgram.transfer({ fromPubkey: holder.publicKey, toPubkey: destination, lamports: 2_000_000 })], holder)
+    const instructions = i === 0 ? [ComputeBudgetProgram.setComputeUnitLimit({ units: 20_000 }), ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 1_000_000 })] : []
+    instructions.push(SystemProgram.transfer({ fromPubkey: holder.publicKey, toPubkey: destination, lamports: 2_000_000 + i }))
+    const signature = await send(acrux, instructions, holder)
     const receipt = await acrux.getTransaction(signature, { commitment: 'finalized', maxSupportedTransactionVersion: 0 })
     assert.ok(receipt?.meta && !receipt.meta.err)
     assert.equal(Math.floor(receipt.slot / epochSlots), nativeEpoch, 'Choose a longer local epoch if the three transfers crossed its end.')
     signatures.push(signature); receipts.push(receipt)
   }
-  const rawBurn = receipts.reduce((sum, receipt) => sum + BigInt(fees.baseFeePerSignature) * BigInt(receipt.transaction.message.header.numRequiredSignatures) * BigInt(fees.baseBurnBps) / 10_000n, 0n)
+  const baseBurn = receipts.reduce((sum, receipt) => sum + BigInt(fees.baseFeePerSignature) * BigInt(receipt.transaction.message.header.numRequiredSignatures) * BigInt(fees.baseBurnBps) / 10_000n, 0n)
+  assert.equal(fees.priorityBurnBps, 5000)
+  const priorityBurn = 20_000n * BigInt(fees.priorityBurnBps) / 10_000n
+  const rawBurn = baseBurn + priorityBurn
   assert.ok(rawBurn / scale > 0n, 'The chosen scale must let these local base fees burn at least one Solana base unit.')
   await waitSlot((nativeEpoch + 1) * epochSlots + 4)
   // The epoch's last cblock is final a few cblocks after the boundary; ask until it is.
@@ -210,6 +215,7 @@ try {
   const supplyAfter = BigInt((await solana.getTokenSupply(mint, 'finalized')).value.amount)
   const vaultAfter = (await token(solana, vault)).amount
   assert.equal(supplyBefore - supplyAfter, rawBurn / scale)
+  if (scale === 1000n) assert.equal(supplyBefore - supplyAfter - baseBurn / scale, 10n)
   assert.equal(vaultBefore - vaultAfter, rawBurn / scale)
   assert.deepEqual((await relay(onSolana, proof)).burned, [])
   assert.equal(BigInt((await solana.getTokenSupply(mint, 'finalized')).value.amount), supplyAfter)

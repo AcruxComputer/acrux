@@ -45,6 +45,6 @@ const source = (await getOrCreateAssociatedTokenAccount(connection, depositor, m
 await mintTo(connection, depositor, mint, source, depositor, amount)
 const sequence = (await program.account.bridge.fetch(bridge)).deposits
 const record = pda(Buffer.from('deposit'), sequence.toArrayLike(Buffer, 'le', 8))
-const signature = await program.methods.deposit(new anchor.BN(amount.toString()), recipient).accounts({ depositor: depositor.publicKey, mint, source, record, allowed, tokenProgram: TOKEN_PROGRAM_ID }).rpc()
+const signature = await program.methods.deposit(new anchor.BN(amount.toString()), recipient).accounts({ depositor: depositor.publicKey, mint, source, record, ceiling: pda(Buffer.from('ceiling'), mint.toBuffer()), allowed, tokenProgram: TOKEN_PROGRAM_ID }).rpc()
 const r = await program.account.depositRecord.fetch(record)
 console.log(JSON.stringify({ signature, sequence: r.sequence.toNumber(), mint: r.mint.toBase58(), recipient: r.recipient.toBase58(), amount: r.amount.toString(), slot: r.slot.toNumber() }))

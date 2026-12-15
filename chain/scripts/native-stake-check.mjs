@@ -193,7 +193,7 @@ try {
   await send(solana, [await onSolana.methods.allowMint().accountsStrict({ authority: authority.publicKey, bridge: addresses.bridge, mint, allowed: addresses.allowed(mint), systemProgram: SystemProgram.programId }).instruction()], authority)
   const sequence = (await onSolana.account.bridge.fetch(addresses.bridge)).deposits
   const deposited = await send(solana, [await onSolana.methods.deposit(new anchor.BN(depositAmount.toString()), holder.publicKey).accountsStrict({
-    depositor: authority.publicKey, bridge: addresses.bridge, mint, allowed: addresses.allowed(mint), source,
+    depositor: authority.publicKey, bridge: addresses.bridge, mint, ceiling: addresses.ceiling(mint), allowed: addresses.allowed(mint), source,
     vault: pda(Buffer.from('vault'), mint.toBuffer()), record: pda(Buffer.from('deposit'), u64(sequence)),
     tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
     eventAuthority: pda(Buffer.from('__event_authority')), program,

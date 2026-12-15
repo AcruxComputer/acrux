@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "acrux-consensus"
-version = "0.4.38"
+version = "0.4.39"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "acrux-crypto"
-version = "0.4.38"
+version = "0.4.39"
 dependencies = [
  "anyhow",
  "bincode",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "acrux-execution"
-version = "0.4.38"
+version = "0.4.39"
 dependencies = [
  "acrux-crypto",
  "acrux-schedule",
@@ -42,12 +42,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "solana-compute-budget",
+ "solana-compute-budget-instruction",
  "solana-sdk",
 ]
 
 [[package]]
 name = "acrux-node"
-version = "0.4.38"
+version = "0.4.39"
 dependencies = [
  "acrux-consensus",
  "acrux-crypto",
@@ -86,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "acrux-schedule"
-version = "0.4.38"
+version = "0.4.39"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -98,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "acrux-transport"
-version = "0.4.38"
+version = "0.4.39"
 dependencies = [
  "anyhow",
  "ed25519-dalek 2.2.0",

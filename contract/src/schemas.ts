@@ -293,13 +293,16 @@ export const BurnEpoch = z.object({
   epoch: Count, firstSlot: Count, lastSlot: Count,
   startedAt: Timestamp.nullable(), endedAt: Timestamp.nullable(), closed: z.boolean(),
   /** Null means this node has no complete historical observation. */
-  baseFeeBurnedLamports: U64.nullable(), feeBurnAmountBaseUnits: U64.nullable(), remainderLamports: U64.nullable(),
+  baseFeeBurnedLamports: U64.nullable(), priorityFeeBurnedLamports: U64.nullable().optional(), burnedLamports: U64.nullable().optional(),
+  feeBurnAmountBaseUnits: U64.nullable(), remainderLamports: U64.nullable(),
   solanaBurn: z.object({ signature: Signature.nullable(), state: openEnum(['not_yet_due', 'pending', 'burned']) }),
   buybackBurnBaseUnits: BaseUnits.nullable(), mintSupplyAtEnd: BurnSupply.nullable(),
 })
 export const Burn = z.object({
   mint: Address.nullable(), mintSupply: BurnSupply.nullable(),
-  totals: z.object({ baseFeeBurnBaseUnits: BaseUnits, buybackBurnBaseUnits: BaseUnits }),
+  totals: z.object({ baseFeeBurnBaseUnits: BaseUnits, buybackBurnBaseUnits: BaseUnits,
+    burnedLamports: U64.nullable().optional(), baseFeeBurnedLamports: U64.nullable().optional(), priorityFeeBurnedLamports: U64.nullable().optional(),
+  }),
   epochs: page(BurnEpoch),
 })
 export type BurnSupply = z.infer<typeof BurnSupply>

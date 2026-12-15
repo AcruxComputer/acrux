@@ -77,7 +77,7 @@ export function createBurnReader(options: {
     return inFlight
   }
   async function read(query: PageQuery): Promise<Burn> {
-    if (!mint) return { mint: null, mintSupply: null, totals: { baseFeeBurnBaseUnits: '0', buybackBurnBaseUnits: '0' }, epochs: { items: [], page: { nextCursor: null, hasMore: false }, asOf: new Date().toISOString() } }
+    if (!mint) return { mint: null, mintSupply: null, totals: { baseFeeBurnBaseUnits: '0', buybackBurnBaseUnits: '0', burnedLamports: '0', baseFeeBurnedLamports: '0', priorityFeeBurnedLamports: '0' }, epochs: { items: [], page: { nextCursor: null, hasMore: false }, asOf: new Date().toISOString() } }
     const parsed = NodeBurns.safeParse(await gateway(query))
     if (!parsed.success) fail('NET_UNAVAILABLE', 'Acrux returned an invalid fee-burn ledger.', { retryable: true, stage: 'read' })
     const node = parsed.data
@@ -130,13 +130,18 @@ export function createBurnReader(options: {
       const creatorBurn = interval ? burns.filter(row => row.createdAt >= interval.from && row.createdAt < interval.to).reduce((sum, row) => sum + BigInt(row.tokenAmount.toFixed(0)), 0n).toString() : null
       const sample = byEpoch.get(epoch.epoch)
       return {
-        ...epoch, startedAt: epoch.startedAt === null ? null : new Date(epoch.startedAt).toISOString(), endedAt: epoch.endedAt === null ? null : new Date(epoch.endedAt).toISOString(),
+        ...epoch,
+        burnedLamports: epoch.burnedLamports === undefined ? epoch.baseFeeBurnedLamports : epoch.burnedLamports,
+        priorityFeeBurnedLamports: epoch.priorityFeeBurnedLamports === undefined ? '0' : epoch.priorityFeeBurnedLamports,
+        startedAt: epoch.startedAt === null ? null : new Date(epoch.startedAt).toISOString(), endedAt: epoch.endedAt === null ? null : new Date(epoch.endedAt).toISOString(),
         solanaBurn: { signature: journal?.signature ?? null, state: journal?.state === 'confirmed' ? 'burned' : journal || due ? 'pending' : 'not_yet_due' },
         buybackBurnBaseUnits: creatorBurn,
         mintSupplyAtEnd: sample ? { amount: sample.amount.toFixed(0), decimals: sample.decimals, sampledAt: sample.sampledAt.toISOString() } : null,
       }
     })
-    return { mint, mintSupply: currentSupply, totals: { baseFeeBurnBaseUnits: confirmedBaseUnits.toString(), buybackBurnBaseUnits: buyback.totals.acruxBurned }, epochs: { items, page: { nextCursor: node.nextCursor, hasMore: node.nextCursor !== null }, asOf: asOf.toISOString() } }
+    return { mint, mintSupply: currentSupply, totals: { baseFeeBurnBaseUnits: confirmedBaseUnits.toString(), buybackBurnBaseUnits: buyback.totals.acruxBurned,
+      burnedLamports: node.burnedLamports ?? null, baseFeeBurnedLamports: node.baseFeeBurnedLamports ?? null,
+      priorityFeeBurnedLamports: node.priorityFeeBurnedLamports === undefined ? '0' : node.priorityFeeBurnedLamports }, epochs: { items, page: { nextCursor: node.nextCursor, hasMore: node.nextCursor !== null }, asOf: asOf.toISOString() } }
   }
   return { read }
 }

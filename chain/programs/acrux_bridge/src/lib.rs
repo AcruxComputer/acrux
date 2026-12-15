@@ -14,7 +14,7 @@
 //! records the withdrawal; Acrux writes it into its cblock's outbox, and `release` on Solana pays it
 //! out of the vault once that cblock is certified, once per withdrawal.
 use anchor_lang::prelude::*;
-use anchor_lang::solana_program::{hash::hashv, sysvar::instructions as ix_sysvar};
+use anchor_lang::solana_program::{bpf_loader_upgradeable::{self, UpgradeableLoaderState}, program::invoke_signed, hash::hashv, sysvar::instructions as ix_sysvar};
 use anchor_spl::associated_token::get_associated_token_address_with_program_id;
 use anchor_spl::token_interface::{burn as token_burn, transfer_checked, Burn, Mint, TokenAccount, TokenInterface, TransferChecked};
 
@@ -39,6 +39,11 @@ pub mod acrux_bridge {
     /// The authority explicitly admits a mint before its tokens can be deposited.
     pub fn allow_mint(ctx: Context<AllowMint>) -> Result<()> {
         ctx.accounts.allowed.set_inner(AllowedMint { mint: ctx.accounts.mint.key() });
+        Ok(())
+    }
+
+    pub fn set_ceiling(ctx: Context<SetCeiling>, max_amount: u64) -> Result<()> {
+        ctx.accounts.ceiling.set_inner(MintCeiling { mint: ctx.accounts.mint.key(), max_amount });
         Ok(())
     }
 
@@ -69,6 +74,9 @@ pub mod acrux_bridge {
             ctx.accounts.mint.decimals,
         )?;
         ctx.accounts.vault.reload()?;
+        if let Some(max_amount) = mint_ceiling(&ctx.accounts.ceiling, &ctx.accounts.mint.key())? {
+            require!(ctx.accounts.vault.amount <= max_amount, BridgeError::CeilingExceeded);
+        }
         let received = ctx.accounts.vault.amount - before;
         require!(received > 0, BridgeError::ZeroAmount);
 
@@ -105,7 +113,7 @@ pub mod acrux_bridge {
         require!(hashv(&[&preimage, &outbox_root]).to_bytes() == hash, BridgeError::BadPreimage);
         let slot = u64::from_le_bytes(preimage.get(..8).ok_or(BridgeError::BadPreimage)?.try_into().unwrap());
         let epoch = slot.checked_mul(4).ok_or(BridgeError::BadPreimage)? / ctx.accounts.bridge.epoch_slots;
-        ctx.accounts.cblock.set_inner(Cblock { slot, epoch, hash, outbox_root, notar: 0, finalize: 0, certified: false, payer: ctx.accounts.payer.key() });
+        ctx.accounts.cblock.set_inner(Cblock { slot, epoch, hash, outbox_root, notar: [0; 32], finalize: [0; 32], certified: false, payer: ctx.accounts.payer.key() });
         Ok(())
     }
 
@@ -113,7 +121,8 @@ pub mod acrux_bridge {
     /// of the cblock's epoch voting Notar or Finalize on its slot and hash.
     pub fn attest_cblock(ctx: Context<AttestCblock>) -> Result<()> {
         let set = &ctx.accounts.set;
-        require!(validated_stake(&set.validators)? == set.total, BridgeError::BadSet);
+        // Both set creation paths validate membership and stake before writing this PDA.
+        require!(set.total > 0 && set.validators.len() <= MAX_VALIDATORS, BridgeError::BadSet);
         let cblock = &mut ctx.accounts.cblock;
         let sysvar = &ctx.accounts.instructions;
         let current = ix_sysvar::load_current_index_checked(sysvar)? as usize;
@@ -133,15 +142,15 @@ pub mod acrux_bridge {
                 signed.extend_from_slice(&cblock.hash);
                 require!(message.len() == 85 && message[..81] == signed[..], BridgeError::BadVote);
                 match u32::from_le_bytes(message[81..85].try_into().unwrap()) {
-                    VOTE_NOTAR => cblock.notar |= 1 << v,
-                    VOTE_FINALIZE => cblock.finalize |= 1 << v,
+                    VOTE_NOTAR => cblock.notar[v / 8] |= 1 << (v % 8),
+                    VOTE_FINALIZE => cblock.finalize[v / 8] |= 1 << (v % 8),
                     _ => return err!(BridgeError::BadVote),
                 }
             }
         }
-        let stake = |bits: u32| set.validators.iter().enumerate().filter(|(i, _)| bits >> i & 1 == 1).map(|(_, v)| v.stake as u128).sum::<u128>();
+        let stake = |bits: &[u8; 32]| set.validators.iter().enumerate().filter(|(i, _)| bits[i / 8] & (1 << (i % 8)) != 0).map(|(_, v)| v.stake as u128).sum::<u128>();
         let total = set.total as u128;
-        if stake(cblock.finalize) * 100 >= total * 60 || stake(cblock.notar) * 100 >= total * 80 {
+        if stake(&cblock.finalize) * 100 >= total * 60 || stake(&cblock.notar) * 100 >= total * 80 {
             cblock.certified = true;
         }
         Ok(())
@@ -318,6 +327,58 @@ pub mod acrux_bridge {
         Ok(())
     }
 
+    pub fn upgrade(ctx: Context<Upgrade>, program: Pubkey, buffer_hash: [u8; 32], nonce: u64, proof: Vec<ProofNode>) -> Result<()> {
+        let accounts = &ctx.accounts;
+        require!(accounts.cblock.certified, BridgeError::NotCertified);
+        let mut entry = [0u8; 76];
+        entry[..4].copy_from_slice(&4u32.to_le_bytes());
+        entry[4..36].copy_from_slice(program.as_ref());
+        entry[36..68].copy_from_slice(&buffer_hash);
+        entry[68..].copy_from_slice(&nonce.to_le_bytes());
+        require!(merkle_root(&entry, &proof) == accounts.cblock.outbox_root, BridgeError::BadProof);
+        require_keys_eq!(accounts.target_program.key(), program, BridgeError::BadUpgradeProgram);
+        require_keys_eq!(*accounts.buffer.owner, bpf_loader_upgradeable::ID, BridgeError::BadUpgradeBuffer);
+        let authority = accounts.upgrade_authority.key();
+        {
+            let data = accounts.buffer.try_borrow_data()?;
+            let metadata = UpgradeableLoaderState::size_of_buffer_metadata();
+            require!(data.len() >= metadata && data[..5] == [1, 0, 0, 0, 1]
+                && &data[5..metadata] == authority.as_ref(), BridgeError::BadUpgradeBuffer);
+            require!(hashv(&[&data[metadata..]]).to_bytes() == buffer_hash, BridgeError::BadBufferHash);
+        }
+        let ix = bpf_loader_upgradeable::upgrade(&program, &accounts.buffer.key(), &authority, &accounts.spill.key());
+        invoke_signed(&ix, &[
+            accounts.program_data.to_account_info(), accounts.target_program.to_account_info(),
+            accounts.buffer.to_account_info(), accounts.spill.to_account_info(), accounts.rent.to_account_info(),
+            accounts.clock.to_account_info(), accounts.upgrade_authority.to_account_info(), accounts.bpf_loader_upgradeable.to_account_info(),
+        ], &[&[b"upgrade_authority", &[ctx.bumps.upgrade_authority]]])?;
+        ctx.accounts.used_nonce.set_inner(UpgradeRecord { program, buffer_hash, nonce });
+        Ok(())
+    }
+
+    /// Expands a pre-upgrade cblock without losing votes, certification or its rent recipient.
+    pub fn widen_cblock(ctx: Context<WidenCblock>, hash: [u8; 32]) -> Result<()> {
+        let account = &ctx.accounts.cblock;
+        let new_len = 8 + Cblock::INIT_SPACE;
+        {
+            let data = account.try_borrow_data()?;
+            require!(data.len() == new_len - 56 && data[..8] == Cblock::DISCRIMINATOR[..]
+                && data[24..56] == hash, BridgeError::BadPreimage);
+        }
+        let top_up = Rent::get()?.minimum_balance(new_len).saturating_sub(account.lamports());
+        if top_up > 0 {
+            anchor_lang::system_program::transfer(CpiContext::new(ctx.accounts.system_program.to_account_info(),
+                anchor_lang::system_program::Transfer { from: ctx.accounts.payer.to_account_info(), to: account.to_account_info() }), top_up)?;
+        }
+        account.realloc(new_len, false)?;
+        let mut data = account.try_borrow_mut_data()?;
+        data.copy_within(96..129, 152);
+        data.copy_within(92..96, 120);
+        data[92..120].fill(0);
+        data[124..152].fill(0);
+        Ok(())
+    }
+
     /// Hands the light client on to `epoch`: the validator set a certified cblock of the epoch
     /// before carries in its outbox, proven against the outbox root.
     pub fn hand_off(ctx: Context<HandOff>, epoch: u64, validators: Vec<Validator>, proof: Vec<ProofNode>) -> Result<()> {
@@ -353,7 +414,7 @@ pub mod acrux_bridge {
     }
 }
 
-pub const MAX_VALIDATORS: usize = 32;
+pub const MAX_VALIDATORS: usize = 256;
 
 fn validated_stake(validators: &[Validator]) -> Result<u64> {
     require!(!validators.is_empty() && validators.len() <= MAX_VALIDATORS, BridgeError::BadSet);
@@ -370,6 +431,19 @@ pub const BURNS_PER_BUCKET: u64 = 8192;
 const VOTE_NOTAR: u32 = 0;
 const VOTE_FINALIZE: u32 = 4;
 const ED25519_PROGRAM: Pubkey = pubkey!("Ed25519SigVerify111111111111111111111111111");
+
+fn mint_ceiling(configured: &AccountInfo, mint: &Pubkey) -> Result<Option<u64>> {
+    require!(!configured.executable, BridgeError::InvalidCeiling);
+    if configured.owner == &anchor_lang::system_program::ID && configured.data_is_empty() {
+        return Ok(None);
+    }
+    require_keys_eq!(*configured.owner, crate::ID, BridgeError::InvalidCeiling);
+    let data = configured.try_borrow_data()?;
+    require!(data.len() == 8 + MintCeiling::INIT_SPACE, BridgeError::InvalidCeiling);
+    let ceiling = MintCeiling::try_deserialize(&mut &data[..]).map_err(|_| BridgeError::InvalidCeiling)?;
+    require_keys_eq!(ceiling.mint, *mint, BridgeError::InvalidCeiling);
+    Ok(Some(ceiling.max_amount))
+}
 
 /// The required per-mint minimum PDA may be absent only when the chain rule has no floor.
 fn minimum_withdrawal(configured: &AccountInfo) -> Result<u64> {
@@ -431,6 +505,21 @@ pub struct Bridge {
 #[derive(InitSpace)]
 pub struct AllowedMint {
     pub mint: Pubkey,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct MintCeiling {
+    pub mint: Pubkey,
+    pub max_amount: u64,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct UpgradeRecord {
+    pub program: Pubkey,
+    pub buffer_hash: [u8; 32],
+    pub nonce: u64,
 }
 
 /// The immutable Solana mint for native fee burns, at `["fee_burn_config"]`.
@@ -546,7 +635,7 @@ pub struct ProofNode {
 pub struct ValidatorSet {
     pub epoch: u64,
     pub total: u64,
-    #[max_len(32)]
+    #[max_len(256)]
     pub validators: Vec<Validator>,
     /// Receives the rent when this account is closed.
     pub payer: Pubkey,
@@ -561,8 +650,8 @@ pub struct Cblock {
     pub epoch: u64,
     pub hash: [u8; 32],
     pub outbox_root: [u8; 32],
-    pub notar: u32,
-    pub finalize: u32,
+    pub notar: [u8; 32],
+    pub finalize: [u8; 32],
     pub certified: bool,
     /// Receives the rent when this account is closed.
     pub payer: Pubkey,
@@ -604,6 +693,18 @@ pub struct AllowMint<'info> {
 }
 
 #[derive(Accounts)]
+pub struct SetCeiling<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(seeds = [b"bridge"], bump = bridge.bump, has_one = authority)]
+    pub bridge: Account<'info, Bridge>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(init_if_needed, payer = authority, space = 8 + MintCeiling::INIT_SPACE, seeds = [b"ceiling", mint.key().as_ref()], bump)]
+    pub ceiling: Account<'info, MintCeiling>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 pub struct InitFeeBurnConfig<'info> {
     #[account(mut)]
     pub authority: Signer<'info>,
@@ -628,6 +729,9 @@ pub struct Deposit<'info> {
     pub mint: InterfaceAccount<'info, Mint>,
     #[account(seeds = [b"allowed", mint.key().as_ref()], bump, has_one = mint)]
     pub allowed: Account<'info, AllowedMint>,
+    /// CHECK: the PDA may be absent. The handler verifies its owner, type and mint.
+    #[account(seeds = [b"ceiling", mint.key().as_ref()], bump)]
+    pub ceiling: UncheckedAccount<'info>,
     #[account(mut, token::mint = mint, token::authority = depositor, token::token_program = token_program)]
     pub source: InterfaceAccount<'info, TokenAccount>,
     /// The mint's vault: a token account at `["vault", mint]` that is its own authority, created
@@ -655,13 +759,13 @@ pub struct Deposit<'info> {
 }
 
 #[derive(Accounts)]
-#[instruction(epoch: u64)]
+#[instruction(epoch: u64, validators: Vec<Validator>)]
 pub struct InitValidatorSet<'info> {
     #[account(mut)]
     pub authority: Signer<'info>,
     #[account(mut, seeds = [b"bridge"], bump = bridge.bump, has_one = authority)]
     pub bridge: Account<'info, Bridge>,
-    #[account(init, payer = authority, space = 8 + ValidatorSet::INIT_SPACE, seeds = [b"set", epoch.to_le_bytes().as_ref()], bump)]
+    #[account(init, payer = authority, space = 8 + 8 + 8 + 4 + validators.len() * Validator::INIT_SPACE + 32, seeds = [b"set", epoch.to_le_bytes().as_ref()], bump)]
     pub set: Account<'info, ValidatorSet>,
     pub system_program: Program<'info, System>,
 }
@@ -804,14 +908,59 @@ pub struct BurnFees<'info> {
 }
 
 #[derive(Accounts)]
-#[instruction(epoch: u64)]
+#[instruction(epoch: u64, validators: Vec<Validator>)]
 pub struct HandOff<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
     #[account(seeds = [b"cblock", cblock.hash.as_ref()], bump)]
     pub cblock: Account<'info, Cblock>,
-    #[account(init, payer = payer, space = 8 + ValidatorSet::INIT_SPACE, seeds = [b"set", epoch.to_le_bytes().as_ref()], bump)]
+    #[account(init, payer = payer, space = 8 + 8 + 8 + 4 + validators.len() * Validator::INIT_SPACE + 32, seeds = [b"set", epoch.to_le_bytes().as_ref()], bump)]
     pub next: Account<'info, ValidatorSet>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(program: Pubkey, buffer_hash: [u8; 32], nonce: u64)]
+pub struct Upgrade<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(seeds = [b"cblock", cblock.hash.as_ref()], bump)]
+    pub cblock: Account<'info, Cblock>,
+    #[account(init, payer = payer, space = 8 + UpgradeRecord::INIT_SPACE, seeds = [b"upgrade", nonce.to_le_bytes().as_ref()], bump)]
+    pub used_nonce: Account<'info, UpgradeRecord>,
+    /// CHECK: signs the loader CPI with the bridge's seeds.
+    #[account(seeds = [b"upgrade_authority"], bump)]
+    pub upgrade_authority: UncheckedAccount<'info>,
+    /// CHECK: bound to the certified program key in the handler and verified by the loader.
+    #[account(mut)]
+    pub target_program: UncheckedAccount<'info>,
+    /// CHECK: the loader instruction derives this address from the certified program key.
+    #[account(mut)]
+    pub program_data: UncheckedAccount<'info>,
+    /// CHECK: the handler checks loader ownership, authority and the hash of the program bytes.
+    #[account(mut)]
+    pub buffer: UncheckedAccount<'info>,
+    #[account(seeds = [b"bridge"], bump = bridge.bump)]
+    pub bridge: Account<'info, Bridge>,
+    /// CHECK: loader rent goes to the bridge authority, including on permissionless submission.
+    #[account(mut, address = bridge.authority)]
+    pub spill: UncheckedAccount<'info>,
+    pub rent: Sysvar<'info, Rent>,
+    pub clock: Sysvar<'info, Clock>,
+    /// CHECK: only the canonical loader can receive the PDA signature.
+    #[account(address = bpf_loader_upgradeable::ID)]
+    pub bpf_loader_upgradeable: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(hash: [u8; 32])]
+pub struct WidenCblock<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    /// CHECK: legacy size, discriminator and hash are verified before conversion.
+    #[account(mut, seeds = [b"cblock", hash.as_ref()], bump, owner = crate::ID)]
+    pub cblock: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
 }
 
@@ -839,7 +988,7 @@ pub enum BridgeError {
     ZeroAmount,
     #[msg("An epoch is a positive number of cblocks.")]
     BadEpoch,
-    #[msg("A validator set holds 1 to 32 validators.")]
+    #[msg("A validator set holds 1 to 256 validators.")]
     BadSet,
     #[msg("The preimage and outbox root do not hash to the cblock's hash.")]
     BadPreimage,
@@ -879,4 +1028,14 @@ pub enum BridgeError {
     AlreadyRefunded,
     #[msg("A refund goes to the depositor's associated token account.")]
     BadRefundDestination,
+    #[msg("The target program differs from the certified upgrade.")]
+    BadUpgradeProgram,
+    #[msg("The upgrade buffer must belong to the loader and name the bridge upgrade authority.")]
+    BadUpgradeBuffer,
+    #[msg("The program bytes differ from the certified buffer hash.")]
+    BadBufferHash,
+    #[msg("The mint ceiling account is invalid.")]
+    InvalidCeiling,
+    #[msg("The deposit would exceed the mint's vault ceiling.")]
+    CeilingExceeded,
 }

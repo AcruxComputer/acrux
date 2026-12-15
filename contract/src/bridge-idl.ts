@@ -516,6 +516,29 @@ export const ACRUX_BRIDGE_IDL = {
      }
     },
     {
+     "name": "ceiling",
+     "pda": {
+      "seeds": [
+       {
+        "kind": "const",
+        "value": [
+         99,
+         101,
+         105,
+         108,
+         105,
+         110,
+         103
+        ]
+       },
+       {
+        "kind": "account",
+        "path": "mint"
+       }
+      ]
+     }
+    },
+    {
      "name": "source",
      "writable": true
     },
@@ -1295,6 +1318,320 @@ export const ACRUX_BRIDGE_IDL = {
    ]
   },
   {
+   "name": "set_ceiling",
+   "discriminator": [
+    209,
+    123,
+    112,
+    251,
+    0,
+    173,
+    196,
+    22
+   ],
+   "accounts": [
+    {
+     "name": "authority",
+     "writable": true,
+     "signer": true,
+     "relations": [
+      "bridge"
+     ]
+    },
+    {
+     "name": "bridge",
+     "pda": {
+      "seeds": [
+       {
+        "kind": "const",
+        "value": [
+         98,
+         114,
+         105,
+         100,
+         103,
+         101
+        ]
+       }
+      ]
+     }
+    },
+    {
+     "name": "mint"
+    },
+    {
+     "name": "ceiling",
+     "writable": true,
+     "pda": {
+      "seeds": [
+       {
+        "kind": "const",
+        "value": [
+         99,
+         101,
+         105,
+         108,
+         105,
+         110,
+         103
+        ]
+       },
+       {
+        "kind": "account",
+        "path": "mint"
+       }
+      ]
+     }
+    },
+    {
+     "name": "system_program",
+     "address": "11111111111111111111111111111111"
+    }
+   ],
+   "args": [
+    {
+     "name": "max_amount",
+     "type": "u64"
+    }
+   ]
+  },
+  {
+   "name": "upgrade",
+   "discriminator": [
+    239,
+    238,
+    57,
+    74,
+    205,
+    87,
+    165,
+    26
+   ],
+   "accounts": [
+    {
+     "name": "payer",
+     "writable": true,
+     "signer": true
+    },
+    {
+     "name": "cblock",
+     "pda": {
+      "seeds": [
+       {
+        "kind": "const",
+        "value": [
+         99,
+         98,
+         108,
+         111,
+         99,
+         107
+        ]
+       },
+       {
+        "kind": "account",
+        "path": "cblock.hash",
+        "account": "Cblock"
+       }
+      ]
+     }
+    },
+    {
+     "name": "used_nonce",
+     "writable": true,
+     "pda": {
+      "seeds": [
+       {
+        "kind": "const",
+        "value": [
+         117,
+         112,
+         103,
+         114,
+         97,
+         100,
+         101
+        ]
+       },
+       {
+        "kind": "arg",
+        "path": "nonce"
+       }
+      ]
+     }
+    },
+    {
+     "name": "upgrade_authority",
+     "pda": {
+      "seeds": [
+       {
+        "kind": "const",
+        "value": [
+         117,
+         112,
+         103,
+         114,
+         97,
+         100,
+         101,
+         95,
+         97,
+         117,
+         116,
+         104,
+         111,
+         114,
+         105,
+         116,
+         121
+        ]
+       }
+      ]
+     }
+    },
+    {
+     "name": "target_program",
+     "writable": true
+    },
+    {
+     "name": "program_data",
+     "writable": true
+    },
+    {
+     "name": "buffer",
+     "writable": true
+    },
+    {
+     "name": "bridge",
+     "pda": {
+      "seeds": [
+       {
+        "kind": "const",
+        "value": [
+         98,
+         114,
+         105,
+         100,
+         103,
+         101
+        ]
+       }
+      ]
+     }
+    },
+    {
+     "name": "spill",
+     "writable": true
+    },
+    {
+     "name": "rent",
+     "address": "SysvarRent111111111111111111111111111111111"
+    },
+    {
+     "name": "clock",
+     "address": "SysvarC1ock11111111111111111111111111111111"
+    },
+    {
+     "name": "bpf_loader_upgradeable",
+     "address": "BPFLoaderUpgradeab1e11111111111111111111111"
+    },
+    {
+     "name": "system_program",
+     "address": "11111111111111111111111111111111"
+    }
+   ],
+   "args": [
+    {
+     "name": "program",
+     "type": "pubkey"
+    },
+    {
+     "name": "buffer_hash",
+     "type": {
+      "array": [
+       "u8",
+       32
+      ]
+     }
+    },
+    {
+     "name": "nonce",
+     "type": "u64"
+    },
+    {
+     "name": "proof",
+     "type": {
+      "vec": {
+       "defined": {
+        "name": "ProofNode"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "widen_cblock",
+   "docs": [
+    "Expands a pre-upgrade cblock without losing votes, certification or its rent recipient."
+   ],
+   "discriminator": [
+    1,
+    242,
+    209,
+    175,
+    136,
+    195,
+    106,
+    175
+   ],
+   "accounts": [
+    {
+     "name": "payer",
+     "writable": true,
+     "signer": true
+    },
+    {
+     "name": "cblock",
+     "writable": true,
+     "pda": {
+      "seeds": [
+       {
+        "kind": "const",
+        "value": [
+         99,
+         98,
+         108,
+         111,
+         99,
+         107
+        ]
+       },
+       {
+        "kind": "arg",
+        "path": "hash"
+       }
+      ]
+     }
+    },
+    {
+     "name": "system_program",
+     "address": "11111111111111111111111111111111"
+    }
+   ],
+   "args": [
+    {
+     "name": "hash",
+     "type": {
+      "array": [
+       "u8",
+       32
+      ]
+     }
+    }
+   ]
+  },
+  {
    "name": "withdraw",
    "docs": [
     "On Acrux: burns `amount` of a bridged token (the mint at `[\"mint\", solana_mint]`) and records",
@@ -1672,6 +2009,19 @@ export const ACRUX_BRIDGE_IDL = {
    ]
   },
   {
+   "name": "MintCeiling",
+   "discriminator": [
+    45,
+    204,
+    196,
+    66,
+    213,
+    187,
+    211,
+    199
+   ]
+  },
+  {
    "name": "NativeGate",
    "discriminator": [
     99,
@@ -1721,6 +2071,19 @@ export const ACRUX_BRIDGE_IDL = {
     119,
     141,
     241
+   ]
+  },
+  {
+   "name": "UpgradeRecord",
+   "discriminator": [
+    246,
+    179,
+    42,
+    145,
+    254,
+    231,
+    32,
+    255
    ]
   },
   {
@@ -1779,7 +2142,7 @@ export const ACRUX_BRIDGE_IDL = {
   {
    "code": 6002,
    "name": "BadSet",
-   "msg": "A validator set holds 1 to 32 validators."
+   "msg": "A validator set holds 1 to 256 validators."
   },
   {
    "code": 6003,
@@ -1875,6 +2238,31 @@ export const ACRUX_BRIDGE_IDL = {
    "code": 6021,
    "name": "BadRefundDestination",
    "msg": "A refund goes to the depositor's associated token account."
+  },
+  {
+   "code": 6022,
+   "name": "BadUpgradeProgram",
+   "msg": "The target program differs from the certified upgrade."
+  },
+  {
+   "code": 6023,
+   "name": "BadUpgradeBuffer",
+   "msg": "The upgrade buffer must belong to the loader and name the bridge upgrade authority."
+  },
+  {
+   "code": 6024,
+   "name": "BadBufferHash",
+   "msg": "The program bytes differ from the certified buffer hash."
+  },
+  {
+   "code": 6025,
+   "name": "InvalidCeiling",
+   "msg": "The mint ceiling account is invalid."
+  },
+  {
+   "code": 6026,
+   "name": "CeilingExceeded",
+   "msg": "The deposit would exceed the mint's vault ceiling."
   }
  ],
  "types": [
@@ -2013,11 +2401,21 @@ export const ACRUX_BRIDGE_IDL = {
      },
      {
       "name": "notar",
-      "type": "u32"
+      "type": {
+       "array": [
+        "u8",
+        32
+       ]
+      }
      },
      {
       "name": "finalize",
-      "type": "u32"
+      "type": {
+       "array": [
+        "u8",
+        32
+       ]
+      }
      },
      {
       "name": "certified",
@@ -2124,6 +2522,22 @@ export const ACRUX_BRIDGE_IDL = {
      {
       "name": "mint",
       "type": "pubkey"
+     }
+    ]
+   }
+  },
+  {
+   "name": "MintCeiling",
+   "type": {
+    "kind": "struct",
+    "fields": [
+     {
+      "name": "mint",
+      "type": "pubkey"
+     },
+     {
+      "name": "max_amount",
+      "type": "u64"
      }
     ]
    }
@@ -2257,6 +2671,31 @@ export const ACRUX_BRIDGE_IDL = {
         1024
        ]
       }
+     }
+    ]
+   }
+  },
+  {
+   "name": "UpgradeRecord",
+   "type": {
+    "kind": "struct",
+    "fields": [
+     {
+      "name": "program",
+      "type": "pubkey"
+     },
+     {
+      "name": "buffer_hash",
+      "type": {
+       "array": [
+        "u8",
+        32
+       ]
+      }
+     },
+     {
+      "name": "nonce",
+      "type": "u64"
      }
     ]
    }

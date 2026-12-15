@@ -46,7 +46,7 @@ const oldProof = makeProof(90, Array.from({ length: firstNew }, (_, i) => i))
 const newProof = makeProof(101, Array.from({ length: withdrawalCount - firstNew }, (_, i) => firstNew + i))
 const latestProof = makeProof(150, []) // Epoch 1 has finalized, while Solana still has only set 0.
 for (const proof of [oldProof, newProof]) accounts.set(cblockPda(proof).toBase58(), await encoded('Cblock', {
-  slot: new BN(proof.consensusSlot), epoch: new BN(Math.floor(proof.consensusSlot * 4 / epochSlots)), hash: [...Buffer.from(proof.hash, 'hex')], outbox_root: [...Buffer.from(proof.outboxRoot, 'hex')], notar: 0, finalize: 1, certified: true, payer: other,
+  slot: new BN(proof.consensusSlot), epoch: new BN(Math.floor(proof.consensusSlot * 4 / epochSlots)), hash: [...Buffer.from(proof.hash, 'hex')], outbox_root: [...Buffer.from(proof.outboxRoot, 'hex')], notar: Array(32).fill(0), finalize: [1, ...Array(31).fill(0)], certified: true, payer: other,
 }))
 accounts.set(pda(Buffer.from('bridge')).toBase58(), await encoded('Bridge', { deposits: new BN(0), bump: 0, authority: other, epoch_slots: new BN(epochSlots), first_epoch: new BN(0), seeded: true, chain_id: [...sha256(Buffer.from(chainId))] }))
 accounts.set(setPda(0).toBase58(), await encoded('ValidatorSet', setValue(0)))

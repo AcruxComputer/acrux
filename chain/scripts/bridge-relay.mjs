@@ -37,6 +37,7 @@ export const pdas = (programId) => {
     set: (epoch) => pda(Buffer.from('set'), u64(epoch)),
     cblock: (hash) => pda(Buffer.from('cblock'), hash),
     released: (sequence) => pda(Buffer.from('released'), u64(BigInt(sequence.toString()) / BigInt(RELEASED_BITS))),
+    ceiling: mint => pda(Buffer.from('ceiling'), mint.toBuffer()),
     allowed: mint => pda(Buffer.from('allowed'), mint.toBuffer()),
     feeBurnConfig: pda(Buffer.from('fee_burn_config')),
     burned: epoch => pda(Buffer.from('fee_burn'), u64(BigInt(epoch.toString()) / BigInt(BURNED_BITS))),
@@ -81,8 +82,11 @@ export function outboxProof(leaves, index) {
   return proof
 }
 
-/// A bincode `OutboxEntry`: a validator set (its epoch and (key, stake) list) or a withdrawal.
+/// Decode a bincode outbox entry for the local relay and its checks.
 export function decodeEntry(bytes) {
+  if (bytes.readUInt32LE(0) === 4 && bytes.length === 76) return {
+    upgrade: true, program: new PublicKey(bytes.subarray(4, 36)), bufferHash: bytes.subarray(36, 68), nonce: new anchor.BN(bytes.subarray(68), 'le'),
+  }
   if (bytes.readUInt32LE(0) === 2) return { feeBurn: true, epoch: new anchor.BN(bytes.readBigUInt64LE(4).toString()), amount: new anchor.BN(bytes.readBigUInt64LE(12).toString()) }
   if (bytes.readUInt32LE(0) === 1) {
     return {
@@ -131,8 +135,11 @@ export async function relay(program, proof) {
   const bridgeState = await program.account.bridge.fetch(pdas(program.programId).bridge)
   const epochSlots = bridgeState.epochSlots.toNumber()
   const report = { slot: proof.consensusSlot, epoch: Math.floor((proof.consensusSlot * 4) / epochSlots), cblock: cblock.toBase58(), transactions: [] }
-  if (!(await connection.getAccountInfo(cblock))) {
+  const posted = await connection.getAccountInfo(cblock)
+  if (!posted) {
     report.transactions.push(await program.methods.postCblock([...hash], [...Buffer.from(proof.outboxRoot, 'hex')], Buffer.from(proof.preimage, 'base64')).accountsPartial({ payer, cblock }).rpc())
+  } else if (posted.data.length === 129) {
+    report.transactions.push(await program.methods.widenCblock([...hash]).accountsStrict({ payer, cblock, systemProgram: anchor.web3.SystemProgram.programId }).rpc())
   }
   // Finalize votes first: 60% of the stake certifies, where Notar needs 80%.
   const votes = [...proof.votes].sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'finalize' ? -1 : 1))
@@ -153,9 +160,15 @@ export async function relay(program, proof) {
   report.handedOn = []
   report.released = []
   report.burned = []
+  report.upgrades = []
   for (const [index, leaf] of leaves.entries()) {
     const entry = decodeEntry(leaf)
     if (!state.certified || !entry) continue
+    if (entry.upgrade) {
+      // The persistent API keeper discovers the buffer and journals the upgrade.
+      report.upgrades.push({ program: entry.program.toBase58(), bufferHash: entry.bufferHash.toString('hex'), nonce: entry.nonce.toString() })
+      continue
+    }
     if (entry.feeBurn) {
       if (entry.amount.isZero()) continue
       const { feeBurnConfig, burned } = pdas(program.programId)

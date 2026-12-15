@@ -70,7 +70,11 @@ fn payer_key(hour: u64, payer: &str) -> String {
 
 fn addresses(executed: &Executed) -> Vec<String> {
     bincode::deserialize::<VersionedTransaction>(&executed.bytes)
-        .map(|tx| tx.message.static_account_keys().iter().map(|k| k.to_string()).collect())
+        .map(|tx| {
+            let loaded = &executed.metadata.loaded_addresses;
+            tx.message.static_account_keys().iter().chain(&loaded.writable).chain(&loaded.readonly)
+                .map(ToString::to_string).collect()
+        })
         .unwrap_or_default()
 }
 

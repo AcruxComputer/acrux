@@ -14,8 +14,10 @@ export const rpcMethods = {
     program: Address.nullable(), mint: Address.nullable(), nativeFromSlot: Count.nullable(), epochSlots: Count.min(1),
     items: z.array(z.object({
       epoch: Count, firstSlot: Count, lastSlot: Count, startedAt: Count.nullable(), endedAt: Count.nullable(), closed: z.boolean(),
-      baseFeeBurnedLamports: U64.nullable(), feeBurnAmountBaseUnits: U64.nullable(), remainderLamports: U64.nullable(),
+      baseFeeBurnedLamports: U64.nullable(), priorityFeeBurnedLamports: U64.nullable().optional(), burnedLamports: U64.nullable().optional(),
+      feeBurnAmountBaseUnits: U64.nullable(), remainderLamports: U64.nullable(),
     })), nextCursor: z.string().regex(/^[0-9]+$/).nullable(), feeBurnedBaseUnits: U64,
+    burnedLamports: U64.nullable().optional(), baseFeeBurnedLamports: U64.nullable().optional(), priorityFeeBurnedLamports: U64.nullable().optional(),
   }) },
   getSnapshot: { params: empty, result: NetSnapshot },
   getSlot: { params: z.strictObject({ slot: Count }), result: Slot },

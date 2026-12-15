@@ -5,12 +5,12 @@ import { attestationBatches, pendingFinalityStore } from '../dist/bridge-relayer
 
 const vote = (validator, kind = 'finalize') => ({ validator, kind, signature: '' })
 const proof = { stakes: Array(12).fill('100000000'), votes: Array.from({ length: 12 }, (_, i) => vote(i)) }
-const plan = attestationBatches(proof, { finalize: 0, notar: 0 })
+const plan = attestationBatches(proof, { finalize: Array(32).fill(0), notar: Array(32).fill(0) })
 assert.equal(plan.kind, 'finalize')
 assert.deepEqual(plan.batches.map(batch => batch.length), [4, 4])
-const partial = attestationBatches(proof, { finalize: 0b1111, notar: 0 })
+const partial = attestationBatches(proof, { finalize: [0b1111, ...Array(31).fill(0)], notar: Array(32).fill(0) })
 assert.deepEqual(partial.batches.flat().map(v => v.validator), [4, 5, 6, 7])
-const notar = attestationBatches({ ...proof, votes: [...proof.votes.slice(0, 4), ...Array.from({ length: 12 }, (_, i) => vote(i, 'notar'))] }, { finalize: 0, notar: 0 })
+const notar = attestationBatches({ ...proof, votes: [...proof.votes.slice(0, 4), ...Array.from({ length: 12 }, (_, i) => vote(i, 'notar'))] }, { finalize: Array(32).fill(0), notar: Array(32).fill(0) })
 assert.equal(notar.kind, 'notar')
 assert.deepEqual(notar.batches.map(batch => batch.length), [4, 4, 2])
 console.log('PASS stake planning: two parallel Finalize batches, counted bits skipped, Notar threshold honored')

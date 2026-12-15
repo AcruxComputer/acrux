@@ -11,7 +11,8 @@ import {
   ExtensionType, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, createInitializeMintInstruction, createInitializeTransferFeeConfigInstruction,
   createMint, getAccount, getMint, getMintLen, getOrCreateAssociatedTokenAccount, mintTo,
 } from '@solana/spl-token'
-import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SYSVAR_INSTRUCTIONS_PUBKEY, SystemProgram, Transaction, sendAndConfirmTransaction } from '@solana/web3.js'
+import { ComputeBudgetProgram, Ed25519Program, TransactionInstruction, SYSVAR_RENT_PUBKEY, SYSVAR_CLOCK_PUBKEY, Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SYSVAR_INSTRUCTIONS_PUBKEY, SystemProgram, Transaction, sendAndConfirmTransaction } from '@solana/web3.js'
+import { wideEpoch, wideKeys, hubId, bufferAddress, upgradeBytes, legacyHash } from './bridge-fixtures.mjs'
 import { chainDir, devKeypair } from '../scripts/dev-keys.mjs'
 import { RPC_URL } from '../scripts/registry.mjs'
 import { DEFAULT_EPOCH_SLOTS, ed25519Instruction, outboxProof, pdas, voteMessage } from '../scripts/bridge-relay.mjs'
@@ -35,7 +36,7 @@ let mint, source
 
 const deposit = (amount, { mintKey = mint, from = source, tokenProgram = TOKEN_PROGRAM_ID, sequence } = {}) =>
   program.methods.deposit(new anchor.BN(amount.toString()), recipient).accounts({
-    depositor: depositor.publicKey, mint: mintKey, allowed: allowedOf(mintKey), source: from, record: recordOf(sequence), tokenProgram,
+    depositor: depositor.publicKey, mint: mintKey, ceiling: pda(Buffer.from('ceiling'), mintKey.toBuffer()), allowed: allowedOf(mintKey), source: from, record: recordOf(sequence), tokenProgram,
   }).rpc()
 
 before(async () => {
@@ -164,6 +165,7 @@ test('M2 validator seed: only the authority seeds the configured first epoch, on
   await assert.rejects(seed(0))
   await assert.rejects(seed(9), err => err.error?.errorCode?.code === 'AlreadySeeded')
   assert.equal((await program.account.validatorSet.fetch(setOf(0))).total.toNumber(), 100)
+  assert.equal((await connection.getAccountInfo(setOf(0))).data.length, 60 + 40 * validators.length)
 })
 
 test('light client: a cblock posts only with the preimage and root of its hash', async () => {
@@ -193,7 +195,7 @@ test('light client: 60% of the stake in Finalize votes certifies, and hands the 
   await assert.rejects(handOff(1, validators, outboxProof(outbox, 0)), (err) => err.error?.errorCode?.code === 'NotCertified')
   await attest([vote(1, 'finalize')])
   const cblock = await program.account.cblock.fetch(cblockOf(hash))
-  assert.deepEqual([cblock.certified, cblock.finalize, cblock.notar], [true, 0b011, 0b010])
+  assert.deepEqual([cblock.certified, cblock.finalize[0], cblock.notar[0]], [true, 0b011, 0b010])
   // A set that is not the one in the outbox, or for another epoch, is refused.
   const changed = validators.map((v, i) => ({ ...v, stake: i === 0 ? 90 : v.stake }))
   await assert.rejects(handOff(1, changed, outboxProof(outbox, 0)), (err) => err.error?.errorCode?.code === 'BadProof')
@@ -433,4 +435,101 @@ test('close validator set: only its payer recovers rent, and the newest two stay
   assert.ok(await connection.getAccountInfo(setOf(1)))
   assert.ok(await connection.getAccountInfo(setOf(2)))
   await program.methods.closeCblock().accountsStrict({ payer: depositor.publicKey, cblock }).rpc()
+})
+
+test('ceiling follows the vault balance and rolls back a deposit one unit over', async () => {
+  const ceiling = pda(Buffer.from('ceiling'), mint.toBuffer())
+  const set = (wallet, limit) => program.methods.setCeiling(new anchor.BN(limit.toString())).accountsStrict({
+    authority: wallet.publicKey, bridge, mint, ceiling, systemProgram: SystemProgram.programId,
+  }).signers(wallet === authority ? [authority] : []).rpc()
+  const balance = (await getAccount(connection, vaultOf(mint))).amount
+  const sequence = (await program.account.bridge.fetch(bridge)).deposits.toNumber()
+  await assert.rejects(set(depositor, balance + 2n), err => err.error?.errorCode?.code === 'ConstraintHasOne')
+  await set(authority, balance + 2n)
+  await deposit(2n, { sequence })
+  const sourceBefore = (await getAccount(connection, source)).amount
+  await assert.rejects(deposit(1n, { sequence: sequence + 1 }), err => err.error?.errorCode?.code === 'CeilingExceeded')
+  assert.equal((await getAccount(connection, source)).amount, sourceBefore)
+  assert.equal((await getAccount(connection, vaultOf(mint))).amount, balance + 2n)
+  assert.equal(await connection.getAccountInfo(recordOf(sequence + 1)), null)
+  await set(authority, balance + 3n)
+  await deposit(1n, { sequence: sequence + 1 })
+  assert.equal((await getAccount(connection, vaultOf(mint))).amount, balance + 3n)
+})
+
+test('a 40-member epoch counts finalization votes above index 31', async () => {
+  const at = wideEpoch * DEFAULT_EPOCH_SLOTS / 4
+  const preimage = u64(at), root = sha256(Buffer.from('wide set')), hash = sha256(preimage, root)
+  const cblock = cblockOf(hash)
+  await program.methods.postCblock([...hash], [...root], preimage).accountsPartial({ payer: depositor.publicKey, cblock }).rpc()
+  const attest = await program.methods.attestCblock().accountsStrict({ bridge, cblock, set: setOf(wideEpoch), instructions: SYSVAR_INSTRUCTIONS_PUBKEY }).instruction()
+  for (let start = 16; start < 40; start += 3) {
+    const votes = wideKeys.slice(start, start + 3).map((key, i) => Ed25519Program.createInstructionWithPrivateKey({
+      privateKey: key.secretKey, message: voteMessage(chainId, start + i, at, hash, 'finalize'),
+    }))
+    await program.provider.sendAndConfirm(new Transaction().add(...votes, attest), [])
+    assert.equal((await program.account.cblock.fetch(cblock)).certified, start === 37)
+  }
+  assert.deepEqual((await program.account.cblock.fetch(cblock)).finalize.slice(0, 5), [0, 0, 255, 255, 255])
+})
+
+test('a pre-upgrade cblock preserves its votes, hash, certificate and rent recipient', async () => {
+  const cblock = cblockOf(legacyHash)
+  const before = (await connection.getAccountInfo(cblock)).data
+  assert.equal(before.length, 129)
+  await program.methods.widenCblock([...legacyHash]).accountsStrict({ payer: depositor.publicKey, cblock, systemProgram: SystemProgram.programId }).rpc()
+  const after = await program.account.cblock.fetch(cblock)
+  assert.equal(after.slot.toNumber(), 9)
+  assert.deepEqual(Buffer.from(after.hash), legacyHash)
+  assert.deepEqual(Buffer.from(after.outboxRoot), before.subarray(56, 88))
+  assert.deepEqual(after.notar, [128, 0, 0, 1, ...Array(28).fill(0)])
+  assert.deepEqual(after.finalize, [5, 0, 0, 2, ...Array(28).fill(0)])
+  assert.ok(after.certified && after.payer.equals(authority.publicKey))
+})
+
+test('a certified upgrade installs the committed Hub Registry ELF once', async () => {
+  const upgradeAuthority = pda(Buffer.from('upgrade_authority'))
+  const programData = PublicKey.findProgramAddressSync([hubId.toBuffer()], loader)[0]
+  const replacement = upgradeBytes(), digest = sha256(replacement), nonce = 900
+  const old = (await connection.getAccountInfo(programData)).data
+  assert.ok(!old.subarray(45, 45 + replacement.length).equals(replacement))
+  // Transfer the local Hub Registry authority while retaining the bridge PDA as its successor.
+  await sendAndConfirmTransaction(connection, new Transaction().add(new TransactionInstruction({
+    programId: loader, data: Buffer.from([4, 0, 0, 0]), keys: [
+      { pubkey: programData, isWritable: true, isSigner: false }, { pubkey: authority.publicKey, isWritable: false, isSigner: true },
+      { pubkey: upgradeAuthority, isWritable: false, isSigner: false },
+    ],
+  })), [authority])
+  const leaf = (hash, nonce) => Buffer.concat([Buffer.from([4, 0, 0, 0]), hubId.toBuffer(), hash, u64(nonce)])
+  // Epoch zero was closed earlier in this suite. Epoch one still has the original validators.
+  const at = DEFAULT_EPOCH_SLOTS / 4 + 10
+  const post = (hash, n) => postBurnCblock([setEntry(2, validators), leaf(hash, n)], at)
+  const invoke = (block, hash, n, target = hubId, proof = outboxProof(block.leaves, 1), buffer = bufferAddress) =>
+    program.methods.upgrade(hubId, [...hash], new anchor.BN(n), proof).accountsStrict({
+      payer: depositor.publicKey, bridge, cblock: block.cblock, usedNonce: pda(Buffer.from('upgrade'), u64(n)), upgradeAuthority,
+      targetProgram: target, programData, buffer, spill: authority.publicKey, rent: SYSVAR_RENT_PUBKEY,
+      clock: SYSVAR_CLOCK_PUBKEY, bpfLoaderUpgradeable: loader, systemProgram: SystemProgram.programId,
+    }).preInstructions([ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 })]).rpc()
+  const block = await post(digest, nonce)
+  const code = name => err => err.error?.errorCode?.code === name
+  await assert.rejects(invoke(block, digest, nonce), code('NotCertified'))
+  await block.certify()
+  await assert.rejects(invoke(block, digest, nonce, hubId, []), code('BadProof'))
+  await assert.rejects(invoke(block, digest, nonce, program.programId), code('BadUpgradeProgram'))
+  await assert.rejects(invoke(block, digest, nonce, hubId, outboxProof(block.leaves, 1), source), code('BadUpgradeBuffer'))
+  const wrong = sha256(Buffer.from('other bytes'))
+  const mismatch = await post(wrong, nonce + 1)
+  await mismatch.certify()
+  await assert.rejects(invoke(mismatch, wrong, nonce + 1), code('BadBufferHash'))
+  assert.equal(await connection.getAccountInfo(pda(Buffer.from('upgrade'), u64(nonce + 1))), null)
+  await invoke(block, digest, nonce)
+  const installed = (await connection.getAccountInfo(programData)).data
+  assert.ok(installed.readBigUInt64LE(4) > old.readBigUInt64LE(4))
+  assert.deepEqual(installed.subarray(45, 45 + replacement.length), replacement)
+  assert.deepEqual(installed.subarray(13, 45), upgradeAuthority.toBuffer())
+  const record = await program.account.upgradeRecord.fetch(pda(Buffer.from('upgrade'), u64(nonce)))
+  assert.ok(record.program.equals(hubId))
+  assert.equal(record.nonce.toNumber(), nonce)
+  assert.deepEqual(Buffer.from(record.bufferHash), digest)
+  await assert.rejects(invoke(block, digest, nonce), err => /already in use/i.test([String(err), ...(err.logs ?? [])].join(' ')))
 })

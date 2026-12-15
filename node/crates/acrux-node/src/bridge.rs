@@ -87,6 +87,7 @@ pub struct ProofArchive {
     fee_burn_cblocks: BTreeSet<u64>,
     /// Refund proofs remain discoverable independently of the rolling window and withdrawal cursor.
     refund_cblocks: BTreeSet<u64>,
+    pub upgrade_cblocks: BTreeSet<u64>,
     pub refunds: BTreeMap<u64, ArchivedRefund>,
     capacity: usize,
     grace_slots: u64,
@@ -112,7 +113,7 @@ impl ProofArchive {
         builder.set_cache_size(64 * 1024 * 1024);
         std::fs::create_dir_all(path.parent().context("bridge proof archive path")?)?;
         let db = builder.create(path)?;
-        let mut archive = Self { store: Arc::new(ProofArchiveStore(db)), epochs: BTreeMap::new(), withdrawals: BTreeMap::new(), fee_burn_cblocks: BTreeSet::new(), refund_cblocks: BTreeSet::new(), refunds:BTreeMap::new(), capacity, grace_slots, warned_above_level: false, shed_since_log: 0 };
+        let mut archive = Self { store: Arc::new(ProofArchiveStore(db)), epochs: BTreeMap::new(), withdrawals: BTreeMap::new(), fee_burn_cblocks: BTreeSet::new(), refund_cblocks: BTreeSet::new(), upgrade_cblocks: BTreeSet::new(), refunds:BTreeMap::new(), capacity, grace_slots, warned_above_level: false, shed_since_log: 0 };
         {
             let w = archive.store.0.begin_write()?;
             {
@@ -126,6 +127,7 @@ impl ProofArchive {
                         if handoff_proof(&proof)? {archive.epochs.entry(slot.value()*4/epoch_slots).or_insert(slot.value());}
                         archive.withdrawals.insert(slot.value(), withdrawal_sequences(&proof)?);
                         if fee_burn_epoch_end(&proof)? { archive.fee_burn_cblocks.insert(slot.value()); }
+                        if has_upgrade(&proof)? { archive.upgrade_cblocks.insert(slot.value()); }
                         let refunds = refund_records(&proof)?;
                         if !refunds.is_empty() { archive.refund_cblocks.insert(slot.value()); }
                         for refund in refunds {
@@ -161,7 +163,8 @@ impl ProofArchive {
         let fee_burn_end = fee_burn_epoch_end(proof)?;
         let refunds = refund_records(proof)?;
         let representative=handoff_proof(proof)? && !self.epochs.contains_key(&epoch);
-        if !withdrawal && !fee_burn_end && refunds.is_empty() && !representative {
+        let upgrade = has_upgrade(proof)?;
+        if !withdrawal && !fee_burn_end && !upgrade && refunds.is_empty() && !representative {
             return Ok(false);
         }
         let sequences = withdrawal_sequences(proof)?;
@@ -175,6 +178,7 @@ impl ProofArchive {
         }
         w.commit()?;
         self.withdrawals.insert(slot, sequences);
+        if upgrade { self.upgrade_cblocks.insert(slot); }
         if fee_burn_end { self.fee_burn_cblocks.insert(slot); }
         if !refunds.is_empty() { self.refund_cblocks.insert(slot); }
         for refund in refunds {
@@ -195,7 +199,7 @@ impl ProofArchive {
         let representatives = self.epochs.values().copied().collect::<BTreeSet<_>>();
         let remove = self.withdrawals.iter()
             .take_while(|(slot, _)| finalized_through.saturating_sub(**slot).saturating_mul(4) > self.grace_slots)
-            .filter(|(slot, sequences)| !sequences.is_empty() && sequences.iter().all(|sequence| *sequence < saved_cursor) && !representatives.contains(*slot) && !self.fee_burn_cblocks.contains(*slot) && !self.refund_cblocks.contains(*slot))
+            .filter(|(slot, sequences)| !sequences.is_empty() && sequences.iter().all(|sequence| *sequence < saved_cursor) && !representatives.contains(*slot) && !self.fee_burn_cblocks.contains(*slot) && !self.refund_cblocks.contains(*slot) && !self.upgrade_cblocks.contains(*slot))
             .take(excess.min(100)).map(|(slot, _)| *slot).collect::<Vec<_>>();
         self.remove(&remove)?;
         self.shed_since_log += remove.len();
@@ -211,7 +215,7 @@ impl ProofArchive {
     /// epoch's representative remains even after payment, because it can still hand that epoch on.
     pub fn prune_paid(&mut self, paid: &BTreeSet<u64>) -> Result<Vec<u64>> {
         let representatives = self.epochs.values().copied().collect::<BTreeSet<_>>();
-        let remove = paid.iter().copied().filter(|slot| self.withdrawals.contains_key(slot) && !representatives.contains(slot) && !self.fee_burn_cblocks.contains(slot) && !self.refund_cblocks.contains(slot)).collect::<Vec<_>>();
+        let remove = paid.iter().copied().filter(|slot| self.withdrawals.contains_key(slot) && !representatives.contains(slot) && !self.fee_burn_cblocks.contains(slot) && !self.refund_cblocks.contains(slot) && !self.upgrade_cblocks.contains(slot)).collect::<Vec<_>>();
         if remove.is_empty() { return Ok(remove) }
         self.remove(&remove)?;
         tracing::info!(event = "bridge_proofs_pruned", count = remove.len(), held = self.withdrawals.len(), "paid bridge proofs pruned");
@@ -232,6 +236,17 @@ impl ProofArchive {
         self.check_capacity();
         Ok(())
     }
+}
+
+fn has_upgrade(proof: &Value) -> Result<bool> {
+    for entry in proof["outbox"].as_array().context("bridge proof outbox")? {
+        let bytes = B64.decode(entry.as_str().context("outbox entry")?)?;
+        if bytes.starts_with(&4u32.to_le_bytes()) {
+            let _: OutboxEntry = bincode::deserialize(&bytes)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn refund_records(proof: &Value) -> Result<Vec<ArchivedRefund>> {
@@ -430,6 +445,7 @@ pub enum OutboxEntry {
     Withdrawal { sequence: u64, solana_mint: [u8; 32], recipient: [u8; 32], amount: u64 },
     FeeBurn { epoch: u64, amount: u64 },
     Refund { sequence: u64 },
+    Upgrade { program: [u8; 32], buffer_hash: [u8; 32], nonce: u64 },
 }
 
 /// The outbox's Merkle root: leaves are the SHA-256 of each entry's bincode, each level pairs
@@ -482,6 +498,43 @@ mod tests {
         cache.observe_finalized(1, 503);
         assert_eq!(cache.records.keys().copied().collect::<Vec<_>>(), vec![503]);
         assert_eq!(cache.next_read, 504);
+    }
+
+    #[test]
+    fn upgrade_wire_layout_and_proof() {
+        let nonce = 0xfedc_ba98_7654_3210u64;
+        let upgrade = OutboxEntry::Upgrade { program: [7; 32], buffer_hash: [9; 32], nonce };
+        let mut bytes = 4u32.to_le_bytes().to_vec();
+        bytes.extend([7; 32]);
+        bytes.extend([9; 32]);
+        bytes.extend(nonce.to_le_bytes());
+        assert_eq!(bytes.len(), 76);
+        assert_eq!(bincode::serialize(&upgrade).unwrap(), bytes);
+        let entries = [OutboxEntry::Refund { sequence: 11 }, upgrade];
+        let proof = outbox_proof(&entries, 1);
+        assert_eq!(proof, vec![(true, crate::crypto::hash(&bincode::serialize(&entries[0]).unwrap()))]);
+        assert_eq!(outbox_root(&entries), crate::crypto::hash(&[proof[0].1, crate::crypto::hash(&bytes)].concat()));
+    }
+
+    #[test]
+    fn upgrade_proofs_survive_cursor_shedding_payment_and_restart() {
+        let (dir, path) = archive_path();
+        {
+            let mut archive = ProofArchive::load(Some(&path), 4000, None, 1, 4).unwrap();
+            archive.keep(1, 0, false, &stored_proof(1, 4000, None)).unwrap();
+            for (slot, sequence) in [(2, None), (3, Some(5))] {
+                let mut proof = stored_proof(slot, 4000, sequence);
+                let entry = OutboxEntry::Upgrade { program: [3; 32], buffer_hash: [4; 32], nonce: slot };
+                proof["outbox"].as_array_mut().unwrap().push(json!(B64.encode(bincode::serialize(&entry).unwrap())));
+                assert!(archive.keep(slot, 0, sequence.is_some(), &proof).unwrap());
+            }
+            assert!(archive.shed_stale(50, Some(6)).unwrap().is_empty());
+            assert!(archive.prune_paid(&[3].into_iter().collect()).unwrap().is_empty());
+        }
+        let archive = ProofArchive::load(Some(&path), 4000, Some(50), 1, 4).unwrap();
+        assert_eq!(archive.upgrade_cblocks.into_iter().collect::<Vec<_>>(), [2, 3]);
+        drop(archive.store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -6,6 +6,7 @@ export type BridgeRelayerConfig = {
   rpcUrl: string
   gatewayUrl: string
   gatewayInternalUrl: string
+  upgradeBuffer?: PublicKey
   keypairFile: string
   intervalMs: number
   maxNewWithdrawalsPerCycle: number
@@ -27,6 +28,11 @@ export function readBridgeRelayerConfig(env: NodeJS.ProcessEnv = process.env): B
     catch { throw new Error(`${name} must be an HTTP URL.`) }
     return value
   }
+  let upgradeBuffer: PublicKey | undefined
+  const rawBuffer = env.BRIDGE_UPGRADE_BUFFER?.trim()
+  if (rawBuffer) {
+    try { upgradeBuffer = new PublicKey(rawBuffer) } catch { throw new Error('BRIDGE_UPGRADE_BUFFER must be a Solana public key.') }
+  }
   const keypairFile = env.BRIDGE_RELAYER_KEYPAIR_FILE?.trim()
   if (!keypairFile) throw new Error('BRIDGE_RELAYER_KEYPAIR_FILE is required when BRIDGE_PROGRAM_ID is set.')
   const rawInterval = env.BRIDGE_RELAYER_INTERVAL_SECONDS?.trim() || '15'
@@ -39,7 +45,7 @@ export function readBridgeRelayerConfig(env: NodeJS.ProcessEnv = process.env): B
     return value
   }
   return {
-    program, rpcUrl: url('SOLANA_RPC_URL'), gatewayUrl: url('GATEWAY_RPC_URL'), gatewayInternalUrl: url('GATEWAY_INTERNAL_URL'), keypairFile, intervalMs: seconds * 1000,
+    program, upgradeBuffer, rpcUrl: url('SOLANA_RPC_URL'), gatewayUrl: url('GATEWAY_RPC_URL'), gatewayInternalUrl: url('GATEWAY_INTERNAL_URL'), keypairFile, intervalMs: seconds * 1000,
     maxNewWithdrawalsPerCycle: batchSize('BRIDGE_RELAYER_MAX_NEW_WITHDRAWALS_PER_CYCLE'),
     maxRetryWithdrawalsPerCycle: batchSize('BRIDGE_RELAYER_MAX_RETRY_WITHDRAWALS_PER_CYCLE'),
     maxAccountRetryWithdrawalsPerCycle: batchSize('BRIDGE_RELAYER_MAX_ACCOUNT_RETRY_WITHDRAWALS_PER_CYCLE', 30),

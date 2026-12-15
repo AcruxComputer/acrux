@@ -41,6 +41,8 @@ pub struct Selection {
     pub gaps: Vec<Gap>,
     pub selected_ids: Vec<String>,
     pub rejected_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fee_rejected_ids: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -65,7 +67,18 @@ pub fn sort_transactions(txs: &mut [Candidate]) {
 pub fn select_with_fees(
     txs: &[Candidate],
     capacity: u64,
-    mut charge_priority: impl FnMut(&Candidate) -> bool,
+    charge_priority: impl FnMut(&Candidate) -> bool,
+) -> Selection {
+    let mut schedule = select_with_deferred_fees(txs, capacity, charge_priority, |_| true);
+    schedule.fee_rejected_ids.clear();
+    schedule
+}
+
+pub fn select_with_deferred_fees(
+    txs: &[Candidate],
+    capacity: u64,
+    mut can_pay: impl FnMut(&Candidate) -> bool,
+    mut on_placed: impl FnMut(&Candidate) -> bool,
 ) -> Selection {
     let mut ordered = txs.to_vec();
     sort_transactions(&mut ordered);
@@ -79,8 +92,10 @@ pub fn select_with_fees(
     let mut scheduled: Vec<(Placement, BTreeSet<&str>)> = Vec::new();
     let mut selected_ids = Vec::new();
     let mut rejected_ids = Vec::new();
+    let mut fee_rejected_ids = Vec::new();
     for tx in &ordered {
-        if !charge_priority(tx) {
+        if !can_pay(tx) {
+            fee_rejected_ids.push(tx.id.clone());
             rejected_ids.push(tx.id.clone());
             continue;
         }
@@ -114,6 +129,11 @@ pub fn select_with_fees(
         }
         candidates.sort_unstable();
         if let Some((pos, _, space_index)) = candidates.first().copied() {
+            if !on_placed(tx) {
+                fee_rejected_ids.push(tx.id.clone());
+                rejected_ids.push(tx.id.clone());
+                continue;
+            }
             let space = spaces.remove(space_index);
             let finish = pos + tx.compute_limit;
             scheduled.push((
@@ -160,6 +180,7 @@ pub fn select_with_fees(
             .collect(),
         selected_ids,
         rejected_ids,
+        fee_rejected_ids,
     }
 }
 
